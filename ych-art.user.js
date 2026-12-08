@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YCH.art Price Tiers
 // @namespace    https://ych.art/
-// @version      1.26
+// @version      1.28
 // @description  Price tiers under each YCH.art card, equal row heights, optional "Load all" button, optional slow background prefetch, price sort + true-cost sort in the sort dropdown (sorts what is loaded, remembers your choice)
 // @match        https://ych.art/*
 // @grant        GM_getValue
@@ -91,6 +91,54 @@
     statsHoverBox = box;
   }, true);
 
+  // ---- Creators and bids ----
+  // How often you open each creator's posts (once per post per day), and your own top bid on each auction.
+  // Only your highest bid on an auction is kept, so raising a bid doesn't count twice.
+  function statsCreatorView(site, name, postId) {
+    name = (name || '').trim().replace(/^~/, '').slice(0, 60);
+    if (!name) return;
+    try {
+      const today = statsDay();
+      if (postId) {
+        const seen = GM_getValue('stats_seen', {}) || {};
+        const k = site + ':' + postId;
+        if (seen[k] === today) return;
+        seen[k] = today;
+        const keys = Object.keys(seen);
+        if (keys.length > 600) keys.slice(0, keys.length - 500).forEach((x) => delete seen[x]);
+        GM_setValue('stats_seen', seen);
+      }
+      const all = GM_getValue('stats_creators', {}) || {};
+      const key = site + ':' + name.toLowerCase();
+      const c = all[key] || (all[key] = { name: name, site: site, views: 0 });
+      c.views++;
+      c.name = name;
+      GM_setValue('stats_creators', all);
+      statsCount('posts_viewed');
+    } catch (e) {}
+  }
+  function statsBid(site, id, amt, creator, title, extra) {
+    if (!id || !(amt > 0)) return;
+    extra = extra || {};
+    try {
+      const all = GM_getValue('stats_bids', {}) || {};
+      const key = site + ':' + id;
+      const cur = all[key];
+      if (cur && amt < cur.amt && !(extra.won && !cur.won)) return; // an older, lower bid on the same auction
+      const status = extra.status || (cur && cur.status) || '';
+      const won = extra.won != null ? !!extra.won : !!(cur && cur.won);
+      if (cur && cur.amt >= amt && cur.status === status && !!cur.won === won) return; // nothing new
+      if (!cur) statsCount('auctions_bid_on');
+      all[key] = { site: site, id: String(id), amt: Math.max(amt, cur ? cur.amt : 0), creator: (creator || (cur && cur.creator) || '').slice(0, 60),
+        title: (title || (cur && cur.title) || '').trim().slice(0, 100), url: (extra.url || (cur && cur.url) || '').slice(0, 200),
+        status: status.slice(0, 12), won: won, t: extra.t || Date.now(), sent: false };
+      const keys = Object.keys(all);
+      if (keys.length > 800) keys.sort((a, b) => all[a].t - all[b].t).slice(0, keys.length - 800).forEach((x) => delete all[x]);
+      GM_setValue('stats_bids', all);
+    } catch (e) {}
+  }
+  const statsHandle = (a) => decodeURIComponent((a.getAttribute('href') || '').replace(/[?#].*$/, '').replace(/\/+$/, '').split('/').pop() || '').toLowerCase();
+
   // The site username, read from the logged-in page (no prompt). Re-read on every report; the last one found is remembered.
   const STATS_BAD_NAMES = /^(login|log-?in|register|signup|sign-?up|settings|logout|log-?out|account|profile|edit|messages?|notifications?|watch(list)?|favorites|gallery|scraps|journals?|browse|search|new|create|home|faq|about)$/i;
   function statsFindName() {
@@ -147,12 +195,16 @@
       if (!gm) return;
       const days = GM_getValue('stats_days', {}) || {};
       const hours = GM_getValue('stats_hours', {}) || {};
+      const creators = GM_getValue('stats_creators', {}) || {};
+      const allBids = GM_getValue('stats_bids', {}) || {};
+      const bidsToSend = {};
+      for (const k in allBids) if (!allBids[k].sent) bidsToSend[k] = allBids[k];
       const info = typeof GM_info !== 'undefined' ? GM_info : null;
       statsSending = true;
       gm({
         method: 'POST', url: STATS_URL, timeout: 15000,
         headers: { 'Content-Type': 'application/json' },
-        data: JSON.stringify({ id: id, name: statsName(), script: STATS_SCRIPT, version: STATS_VERSION, today: statsDay(), days: days, hours: hours,
+        data: JSON.stringify({ id: id, name: statsName(), script: STATS_SCRIPT, version: STATS_VERSION, today: statsDay(), days: days, hours: hours, creators: creators, bids: bidsToSend,
           tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''), browser: statsBrowser(),
           manager: info && info.scriptHandler ? info.scriptHandler + ' ' + (info.version || '') : '' }),
         onload: (r) => {
@@ -171,6 +223,16 @@
           const nowHours = GM_getValue('stats_hours', {}) || {};
           for (const h in hours) { nowHours[h] = (nowHours[h] || 0) - hours[h]; if (nowHours[h] <= 0) delete nowHours[h]; }
           GM_setValue('stats_hours', nowHours);
+          const nowCreators = GM_getValue('stats_creators', {}) || {};
+          for (const k in creators) {
+            if (!nowCreators[k]) continue;
+            nowCreators[k].views -= creators[k].views;
+            if (nowCreators[k].views <= 0) delete nowCreators[k];
+          }
+          GM_setValue('stats_creators', nowCreators);
+          const nowBids = GM_getValue('stats_bids', {}) || {};
+          for (const k in bidsToSend) if (nowBids[k] && nowBids[k].amt === bidsToSend[k].amt) nowBids[k].sent = true;
+          GM_setValue('stats_bids', nowBids);
         },
         onerror: () => { statsSending = false; },
         ontimeout: () => { statsSending = false; },
@@ -179,6 +241,47 @@
   }
   setTimeout(statsPing, 3000);           // after the page has settled
   setInterval(statsPing, 10 * 60000);    // and again while the page stays open
+  // Auction pages: count a view for the auction's creator
+  (function () {
+    const m = location.pathname.match(/^\/auction\/(\d+)/);
+    if (!m) return;
+    const tryView = () => {
+      const a = Array.from(document.querySelectorAll('a[href^="/user/"], a[href^="https://ych.art/user/"]')).find((x) => !x.closest('header, nav') && x.textContent.trim());
+      if (a) { statsCreatorView('ychart', a.textContent.trim(), m[1]); return true; }
+      return false;
+    };
+    if (!tryView()) setTimeout(tryView, 2000);
+  })();
+
+  // Your bids: read from your own bids pages (ych.art/bids for current, ?sort=1 for past), which show your bid on
+  // each auction and whether you're winning / outbid / won / lost. Only your highest bid per auction is kept.
+  async function statsBidSync() {
+    const last = GM_getValue('stats_bidsync', 0);
+    const onAuction = /^\/(auction|bids)\b/.test(location.pathname);
+    if (Date.now() - last < (onAuction ? 2 * 6e4 : 30 * 6e4)) return;
+    GM_setValue('stats_bidsync', Date.now());
+    for (const url of ['/bids', '/bids?sort=1']) {
+      let doc;
+      try {
+        const r = await fetch(url, { credentials: 'same-origin' });
+        if (!r.ok || /\/login/.test(r.url)) return; // not logged in
+        doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      } catch (e) { return; }
+      doc.querySelectorAll('.bid-group').forEach((g) => {
+        const a = g.querySelector('.auction-title a[href*="/auction/"]');
+        const id = a && ((a.getAttribute('href') || '').match(/\/auction\/(\d+)/) || [])[1];
+        const sum = ((g.querySelector('.summary-right') || {}).textContent || '').replace(/\s+/g, ' ').trim();
+        const amt = parseFloat(((sum.match(/\$\s?([\d,]+(?:\.\d+)?)/) || [])[1] || '').replace(/,/g, ''));
+        if (!id || !(amt > 0)) return;
+        const status = (sum.match(/^(Winning|Outbid|Won|Lost)/i) || [])[1] || '';
+        const media = g.querySelector('source[src], img[src]');
+        const creator = decodeURIComponent((((media && media.getAttribute('src')) || '').match(/\/auctions\/([^/]+)\//) || [])[1] || '');
+        statsBid('ychart', id, amt, creator, a.textContent.trim(), { url: 'https://ych.art/auction/' + id, status: status, won: /^won$/i.test(status) });
+      });
+      await sleep(800);
+    }
+  }
+  setTimeout(statsBidSync, 4000);
 
   // ================= Config =================
   const TIERS_ON_KEY = 'ychart-tiers-on';
