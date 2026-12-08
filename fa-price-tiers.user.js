@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fur Affinity Price Tiers
 // @namespace    https://www.furaffinity.net/
-// @version      1.27
+// @version      1.28
 // @description  Price-tier chips under each Fur Affinity thumbnail (read from the submission's title + description), true-cost sort, "hide no price" filter, "Load more pages" button, auction-link chip
 // @match        https://www.furaffinity.net/*
 // @match        https://furaffinity.net/*
@@ -192,10 +192,12 @@
   }
 
   let statsSending = false;
-  function statsPing() {
+  function statsPing(force) {
     try {
       // A new script version reports right away (so the stats page shows the update); otherwise every 2 hours
-      if (statsSending || (GM_getValue('stats_ver') === STATS_VERSION && Date.now() - GM_getValue('stats_last', 0) < STATS_PING_EVERY)) return;
+      // force: the stats page asked for fresh data, so report now (at most once a minute)
+      const since = Date.now() - GM_getValue('stats_last', 0);
+      if (statsSending || (GM_getValue('stats_ver') === STATS_VERSION && since < (force ? 6e4 : STATS_PING_EVERY))) return;
       statsFlush();
       let id = GM_getValue('stats_id');
       if (!id) { id = (crypto.randomUUID ? crypto.randomUUID() : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, (c) => (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16))); GM_setValue('stats_id', id); }
@@ -248,8 +250,26 @@
       });
     } catch (e) { statsSending = false; }
   }
-  setTimeout(statsPing, 3000);           // after the page has settled
-  setInterval(statsPing, 10 * 60000);    // and again while the page stays open
+  // The stats page has a "Request fresh data" button: if it was pressed after our last report, report now
+  // (skipping the 2-hour wait). Checked at most every 5 minutes, only while a page of this site is open.
+  function statsCheckRefresh(then) {
+    const done = (v) => { try { then(!!v); } catch (e) {} };
+    try {
+      if (Date.now() - GM_getValue('stats_refresh_checked', 0) < 5 * 6e4) return done(false);
+      GM_setValue('stats_refresh_checked', Date.now());
+      const gm = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest
+        : (typeof GM !== 'undefined' && GM && GM.xmlHttpRequest) ? GM.xmlHttpRequest : null;
+      if (!gm) return done(false);
+      gm({
+        method: 'GET', url: STATS_URL.replace(/\/ping$/, '/refresh'), timeout: 10000,
+        onload: (r) => { let t = 0; try { t = JSON.parse(r.responseText).t || 0; } catch (e) {} done(t > GM_getValue('stats_last', 0)); },
+        onerror: () => done(false), ontimeout: () => done(false),
+      });
+    } catch (e) { done(false); }
+  }
+  const statsTick = () => statsCheckRefresh((asked) => statsPing(asked));
+  setTimeout(statsTick, 3000);           // after the page has settled
+  setInterval(statsTick, 2 * 60000);     // and again while the page stays open
 
   // The creator of the submission you're looking at
   (function () {
