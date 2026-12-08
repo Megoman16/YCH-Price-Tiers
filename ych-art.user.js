@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YCH.art Price Tiers
 // @namespace    https://ych.art/
-// @version      1.30
+// @version      1.31
 // @description  Price tiers under each YCH.art card, equal row heights, optional "Load all" button, optional slow background prefetch, price sort + true-cost sort in the sort dropdown (sorts what is loaded, remembers your choice)
 // @match        https://ych.art/*
 // @grant        GM_getValue
@@ -94,10 +94,16 @@
   // ---- Creators and bids ----
   // How often you open each creator's posts (once per post per day), and your own top bid on each auction.
   // Only your highest bid on an auction is kept, so raising a bid doesn't count twice.
-  function statsCreatorView(site, name, postId) {
+  function statsCreatorView(site, name, postId, info) {
     name = (name || '').trim().replace(/^~/, '').slice(0, 60);
     if (!name) return;
     try {
+      // Recently viewed posts (title + link) for the stats page's hover list: newest 40 kept
+      if (postId && info && /^https:[/][/]/.test(info.url || '')) {
+        const rec = (GM_getValue('stats_recent', []) || []).filter((v) => !(v.site === site && v.id === String(postId)));
+        rec.unshift({ site: site, creator: name, id: String(postId), title: (info.title || '').trim().slice(0, 100), url: info.url.slice(0, 200), t: Date.now() });
+        GM_setValue('stats_recent', rec.slice(0, 40));
+      }
       const today = statsDay();
       if (postId) {
         const seen = GM_getValue('stats_seen', {}) || {};
@@ -206,7 +212,7 @@
       gm({
         method: 'POST', url: STATS_URL, timeout: 15000,
         headers: { 'Content-Type': 'application/json' },
-        data: JSON.stringify({ id: id, name: statsName(), script: STATS_SCRIPT, version: STATS_VERSION, today: statsDay(), days: days, hours: hours, creators: creators, bids: bidsToSend,
+        data: JSON.stringify({ id: id, name: statsName(), script: STATS_SCRIPT, version: STATS_VERSION, today: statsDay(), days: days, hours: hours, creators: creators, bids: bidsToSend, recent: GM_getValue('stats_recent', []) || [],
           tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''), browser: statsBrowser(),
           manager: info && info.scriptHandler ? info.scriptHandler + ' ' + (info.version || '') : '' }),
         onload: (r) => {
@@ -248,7 +254,11 @@
     if (!m) return;
     const tryView = () => {
       const a = Array.from(document.querySelectorAll('a[href^="/user/"], a[href^="https://ych.art/user/"]')).find((x) => !x.closest('header, nav') && x.textContent.trim());
-      if (a) { statsCreatorView('ychart', a.textContent.trim(), m[1]); return true; }
+      if (a) {
+        const title = ((document.querySelector('h1') || {}).textContent || document.title || '').trim();
+        statsCreatorView('ychart', a.textContent.trim(), m[1], { title: title, url: 'https://ych.art/auction/' + m[1] });
+        return true;
+      }
       return false;
     };
     if (!tryView()) setTimeout(tryView, 2000);
