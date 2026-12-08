@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fur Affinity Price Tiers
 // @namespace    https://www.furaffinity.net/
-// @version      1.28
+// @version      1.29
 // @description  Price-tier chips under each Fur Affinity thumbnail (read from the submission's title + description), true-cost sort, "hide no price" filter, "Load more pages" button, auction-link chip
 // @match        https://www.furaffinity.net/*
 // @match        https://furaffinity.net/*
@@ -103,10 +103,16 @@
   // ---- Creators and bids ----
   // How often you open each creator's posts (once per post per day), and your own top bid on each auction.
   // Only your highest bid on an auction is kept, so raising a bid doesn't count twice.
-  function statsCreatorView(site, name, postId) {
+  function statsCreatorView(site, name, postId, info) {
     name = (name || '').trim().replace(/^~/, '').slice(0, 60);
     if (!name) return;
     try {
+      // Recently viewed posts (title + link) for the stats page's hover list: newest 40 kept
+      if (postId && info && /^https:[/][/]/.test(info.url || '')) {
+        const rec = (GM_getValue('stats_recent', []) || []).filter((v) => !(v.site === site && v.id === String(postId)));
+        rec.unshift({ site: site, creator: name, id: String(postId), title: (info.title || '').trim().slice(0, 100), url: info.url.slice(0, 200), t: Date.now() });
+        GM_setValue('stats_recent', rec.slice(0, 40));
+      }
       const today = statsDay();
       if (postId) {
         const seen = GM_getValue('stats_seen', {}) || {};
@@ -215,7 +221,7 @@
       gm({
         method: 'POST', url: STATS_URL, timeout: 15000,
         headers: { 'Content-Type': 'application/json' },
-        data: JSON.stringify({ id: id, name: statsName(), script: STATS_SCRIPT, version: STATS_VERSION, today: statsDay(), days: days, hours: hours, creators: creators, bids: bidsToSend,
+        data: JSON.stringify({ id: id, name: statsName(), script: STATS_SCRIPT, version: STATS_VERSION, today: statsDay(), days: days, hours: hours, creators: creators, bids: bidsToSend, recent: GM_getValue('stats_recent', []) || [],
           tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''), browser: statsBrowser(),
           manager: info && info.scriptHandler ? info.scriptHandler + ' ' + (info.version || '') : '' }),
         onload: (r) => {
@@ -278,7 +284,8 @@
     const og = ((document.querySelector('meta[property="og:title"]') || {}).content || '').replace(/\s*--\s*Fur Affinity.*$/i, '');
     const by = og.lastIndexOf(' by ');
     const a = document.querySelector('.submission-id-sub-container a[href^="/user/"], .classic-submission-title a[href^="/user/"]');
-    statsCreatorView('fa', by > 0 ? og.slice(by + 4) : (a ? a.textContent : ''), m[1]);
+    statsCreatorView('fa', by > 0 ? og.slice(by + 4) : (a ? a.textContent : ''), m[1],
+      { title: by > 0 ? og.slice(0, by) : og, url: 'https://www.furaffinity.net/view/' + m[1] + '/' });
   })();
   if (/^\/(view|full)\//.test(location.pathname)) return; // the price tiers have nothing to do on a submission page itself
 
