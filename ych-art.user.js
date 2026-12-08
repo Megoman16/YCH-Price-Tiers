@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YCH.art Price Tiers
 // @namespace    https://ych.art/
-// @version      1.32
+// @version      1.33
 // @description  Price tiers under each YCH.art card, equal row heights, optional "Load all" button, optional slow background prefetch, price sort + true-cost sort in the sort dropdown (sorts what is loaded, remembers your choice)
 // @match        https://ych.art/*
 // @grant        GM_getValue
@@ -94,6 +94,14 @@
   // ---- Creators and bids ----
   // How often you open each creator's posts (once per post per day), and your own top bid on each auction.
   // Only your highest bid on an auction is kept, so raising a bid doesn't count twice.
+  // The post's preview image (the one sites show in link previews), for the stats page's hover list
+  function statsPreviewImage() {
+    const m = document.querySelector('meta[property="og:image"], meta[name="twitter:image"]');
+    let u = (m && m.content) || '';
+    if (!u) { const img = document.querySelector('#submissionImg'); u = img ? (img.getAttribute('data-preview-src') || img.getAttribute('src') || '') : ''; }
+    if (u.startsWith('//')) u = 'https:' + u;
+    return /^https:[/][/]/.test(u) ? u.slice(0, 300) : '';
+  }
   function statsCreatorView(site, name, postId, info) {
     name = (name || '').trim().replace(/^~/, '').slice(0, 60);
     if (!name) return;
@@ -101,7 +109,7 @@
       // Recently viewed posts (title + link) for the stats page's hover list: newest 40 kept
       if (postId && info && /^https:[/][/]/.test(info.url || '')) {
         const rec = (GM_getValue('stats_recent', []) || []).filter((v) => !(v.site === site && v.id === String(postId)));
-        rec.unshift({ site: site, creator: name, id: String(postId), title: (info.title || '').trim().slice(0, 100), url: info.url.slice(0, 200), t: Date.now() });
+        rec.unshift({ site: site, creator: name, id: String(postId), title: (info.title || '').trim().slice(0, 100), url: info.url.slice(0, 200), thumb: statsPreviewImage(), t: Date.now() });
         GM_setValue('stats_recent', rec.slice(0, 40));
       }
       const today = statsDay();
