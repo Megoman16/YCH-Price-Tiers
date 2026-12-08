@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YCH.Commishes Price Sorter + Tier Chips
 // @namespace    https://ych.commishes.com/
-// @version      5.21
+// @version      5.23
 // @description  Price sort (loads ALL listings first), a "Sort by true cost" toggle, and price-tier chips (grouped by section, with a true-cost chip) inside each card
 // @match        https://ych.commishes.com/*
 // @grant        GM_getValue
@@ -91,6 +91,54 @@
     statsHoverBox = box;
   }, true);
 
+  // ---- Creators and bids ----
+  // How often you open each creator's posts (once per post per day), and your own top bid on each auction.
+  // Only your highest bid on an auction is kept, so raising a bid doesn't count twice.
+  function statsCreatorView(site, name, postId) {
+    name = (name || '').trim().replace(/^~/, '').slice(0, 60);
+    if (!name) return;
+    try {
+      const today = statsDay();
+      if (postId) {
+        const seen = GM_getValue('stats_seen', {}) || {};
+        const k = site + ':' + postId;
+        if (seen[k] === today) return;
+        seen[k] = today;
+        const keys = Object.keys(seen);
+        if (keys.length > 600) keys.slice(0, keys.length - 500).forEach((x) => delete seen[x]);
+        GM_setValue('stats_seen', seen);
+      }
+      const all = GM_getValue('stats_creators', {}) || {};
+      const key = site + ':' + name.toLowerCase();
+      const c = all[key] || (all[key] = { name: name, site: site, views: 0 });
+      c.views++;
+      c.name = name;
+      GM_setValue('stats_creators', all);
+      statsCount('posts_viewed');
+    } catch (e) {}
+  }
+  function statsBid(site, id, amt, creator, title, extra) {
+    if (!id || !(amt > 0)) return;
+    extra = extra || {};
+    try {
+      const all = GM_getValue('stats_bids', {}) || {};
+      const key = site + ':' + id;
+      const cur = all[key];
+      if (cur && amt < cur.amt && !(extra.won && !cur.won)) return; // an older, lower bid on the same auction
+      const status = extra.status || (cur && cur.status) || '';
+      const won = extra.won != null ? !!extra.won : !!(cur && cur.won);
+      if (cur && cur.amt >= amt && cur.status === status && !!cur.won === won) return; // nothing new
+      if (!cur) statsCount('auctions_bid_on');
+      all[key] = { site: site, id: String(id), amt: Math.max(amt, cur ? cur.amt : 0), creator: (creator || (cur && cur.creator) || '').slice(0, 60),
+        title: (title || (cur && cur.title) || '').trim().slice(0, 100), url: (extra.url || (cur && cur.url) || '').slice(0, 200),
+        status: status.slice(0, 12), won: won, t: extra.t || Date.now(), sent: false };
+      const keys = Object.keys(all);
+      if (keys.length > 800) keys.sort((a, b) => all[a].t - all[b].t).slice(0, keys.length - 800).forEach((x) => delete all[x]);
+      GM_setValue('stats_bids', all);
+    } catch (e) {}
+  }
+  const statsHandle = (a) => decodeURIComponent((a.getAttribute('href') || '').replace(/[?#].*$/, '').replace(/\/+$/, '').split('/').pop() || '').toLowerCase();
+
   // The site username, read from the logged-in page (no prompt). Re-read on every report; the last one found is remembered.
   const STATS_BAD_NAMES = /^(login|log-?in|register|signup|sign-?up|settings|logout|log-?out|account|profile|edit|messages?|notifications?|watch(list)?|favorites|gallery|scraps|journals?|browse|search|new|create|home|faq|about)$/i;
   function statsFindName() {
@@ -147,12 +195,16 @@
       if (!gm) return;
       const days = GM_getValue('stats_days', {}) || {};
       const hours = GM_getValue('stats_hours', {}) || {};
+      const creators = GM_getValue('stats_creators', {}) || {};
+      const allBids = GM_getValue('stats_bids', {}) || {};
+      const bidsToSend = {};
+      for (const k in allBids) if (!allBids[k].sent) bidsToSend[k] = allBids[k];
       const info = typeof GM_info !== 'undefined' ? GM_info : null;
       statsSending = true;
       gm({
         method: 'POST', url: STATS_URL, timeout: 15000,
         headers: { 'Content-Type': 'application/json' },
-        data: JSON.stringify({ id: id, name: statsName(), script: STATS_SCRIPT, version: STATS_VERSION, today: statsDay(), days: days, hours: hours,
+        data: JSON.stringify({ id: id, name: statsName(), script: STATS_SCRIPT, version: STATS_VERSION, today: statsDay(), days: days, hours: hours, creators: creators, bids: bidsToSend,
           tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''), browser: statsBrowser(),
           manager: info && info.scriptHandler ? info.scriptHandler + ' ' + (info.version || '') : '' }),
         onload: (r) => {
@@ -171,6 +223,16 @@
           const nowHours = GM_getValue('stats_hours', {}) || {};
           for (const h in hours) { nowHours[h] = (nowHours[h] || 0) - hours[h]; if (nowHours[h] <= 0) delete nowHours[h]; }
           GM_setValue('stats_hours', nowHours);
+          const nowCreators = GM_getValue('stats_creators', {}) || {};
+          for (const k in creators) {
+            if (!nowCreators[k]) continue;
+            nowCreators[k].views -= creators[k].views;
+            if (nowCreators[k].views <= 0) delete nowCreators[k];
+          }
+          GM_setValue('stats_creators', nowCreators);
+          const nowBids = GM_getValue('stats_bids', {}) || {};
+          for (const k in bidsToSend) if (nowBids[k] && nowBids[k].amt === bidsToSend[k].amt) nowBids[k].sent = true;
+          GM_setValue('stats_bids', nowBids);
         },
         onerror: () => { statsSending = false; },
         ontimeout: () => { statsSending = false; },
@@ -179,6 +241,57 @@
   }
   setTimeout(statsPing, 3000);           // after the page has settled
   setInterval(statsPing, 10 * 60000);    // and again while the page stays open
+  // Auction pages: count a view for the auction's creator
+  function statsAuctionView() {
+    const m = location.pathname.match(/^\/auction\/show\/([A-Za-z0-9]+)/);
+    const box = m && document.getElementById('auction');
+    if (!box || statsAuctionView.done) return;
+    const creatorA = Array.from(box.querySelectorAll('a[href*="/user/"]')).find((a) => !a.closest('.bids') && a.textContent.trim() && !/commishes\.com\/user\/profile|portfolio\./.test(a.href));
+    if (creatorA) { statsAuctionView.done = true; statsCreatorView('commishes', creatorA.textContent.trim(), m[1]); }
+  }
+  if (/^\/auction\/show\//.test(location.pathname)) {
+    let viewTimer = null;
+    setTimeout(statsAuctionView, 1500);
+    const mo = new MutationObserver(() => { clearTimeout(viewTimer); viewTimer = setTimeout(() => { statsAuctionView(); if (statsAuctionView.done) mo.disconnect(); }, 800); });
+    mo.observe(document.body, { childList: true, subtree: true });
+  }
+
+  // Your bids: read from your own bid history (ych.commishes.com/bids/history), which lists your bid on every
+  // auction, its creator and whether you won. Only your highest bid per auction is kept.
+  async function statsBidSync() {
+    const last = GM_getValue('stats_bidsync', 0);
+    const onAuction = /^\/(auction\/show|bids)\//.test(location.pathname);
+    if (Date.now() - last < (onAuction ? 2 * 6e4 : 30 * 6e4)) return;
+    GM_setValue('stats_bidsync', Date.now());
+    const first = !GM_getValue('stats_bidsync_full', false);
+    let pages = 1;
+    for (let page = 1; page <= Math.min(pages, first ? 15 : 2); page++) {
+      let j;
+      try {
+        const r = await fetch('/bids/history.json?page=' + page, { credentials: 'same-origin' });
+        if (!r.ok) return; // not logged in
+        j = await r.json();
+      } catch (e) { return; }
+      if (!j || j.status !== 'OK' || !Array.isArray(j.payload)) return;
+      pages = j.pages || 1;
+      j.payload.forEach((e) => {
+        const a = e.auction || {};
+        const code = ((a.url || '').match(/\/auction\/show\/([A-Za-z0-9]+)/) || [])[1];
+        const amt = Number(e.bid);
+        if (!code || !(amt > 0)) return;
+        // Your own name (for the stats page) when your bid is the top one
+        if (e.top && e.top.id === e.id && e.top.user && e.top.user.name && !GM_getValue('stats_name', '')) GM_setValue('stats_name', String(e.top.user.name).slice(0, 40));
+        const ended = a.endsunix && a.endsunix * 1000 < Date.now();
+        const leading = e.top && Number(e.top.bid) <= amt;
+        statsBid('commishes', code, amt, a.userName || '', a.title || '', {
+          url: 'https://ych.commishes.com' + a.url, won: !!e.winner || (ended && leading),
+          status: ended ? (e.winner || leading ? 'Won' : 'Lost') : (leading ? 'Winning' : 'Outbid'), t: (e.created || 0) * 1000 || Date.now() });
+      });
+      if (page < pages) await sleep(800);
+    }
+    GM_setValue('stats_bidsync_full', true);
+  }
+  setTimeout(statsBidSync, 4000);
 
   // ================= Config =================
   const STORE_KEY = 'ych-price-sort-mode';
