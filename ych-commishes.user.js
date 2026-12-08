@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YCH.Commishes Price Sorter + Tier Chips
 // @namespace    https://ych.commishes.com/
-// @version      5.25
+// @version      5.26
 // @description  Price sort (loads ALL listings first), a "Sort by true cost" toggle, and price-tier chips (grouped by section, with a true-cost chip) inside each card
 // @match        https://ych.commishes.com/*
 // @grant        GM_getValue
@@ -94,10 +94,16 @@
   // ---- Creators and bids ----
   // How often you open each creator's posts (once per post per day), and your own top bid on each auction.
   // Only your highest bid on an auction is kept, so raising a bid doesn't count twice.
-  function statsCreatorView(site, name, postId) {
+  function statsCreatorView(site, name, postId, info) {
     name = (name || '').trim().replace(/^~/, '').slice(0, 60);
     if (!name) return;
     try {
+      // Recently viewed posts (title + link) for the stats page's hover list: newest 40 kept
+      if (postId && info && /^https:[/][/]/.test(info.url || '')) {
+        const rec = (GM_getValue('stats_recent', []) || []).filter((v) => !(v.site === site && v.id === String(postId)));
+        rec.unshift({ site: site, creator: name, id: String(postId), title: (info.title || '').trim().slice(0, 100), url: info.url.slice(0, 200), t: Date.now() });
+        GM_setValue('stats_recent', rec.slice(0, 40));
+      }
       const today = statsDay();
       if (postId) {
         const seen = GM_getValue('stats_seen', {}) || {};
@@ -206,7 +212,7 @@
       gm({
         method: 'POST', url: STATS_URL, timeout: 15000,
         headers: { 'Content-Type': 'application/json' },
-        data: JSON.stringify({ id: id, name: statsName(), script: STATS_SCRIPT, version: STATS_VERSION, today: statsDay(), days: days, hours: hours, creators: creators, bids: bidsToSend,
+        data: JSON.stringify({ id: id, name: statsName(), script: STATS_SCRIPT, version: STATS_VERSION, today: statsDay(), days: days, hours: hours, creators: creators, bids: bidsToSend, recent: GM_getValue('stats_recent', []) || [],
           tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''), browser: statsBrowser(),
           manager: info && info.scriptHandler ? info.scriptHandler + ' ' + (info.version || '') : '' }),
         onload: (r) => {
@@ -248,7 +254,11 @@
     const box = m && document.getElementById('auction');
     if (!box || statsAuctionView.done) return;
     const creatorA = Array.from(box.querySelectorAll('a[href*="/user/"]')).find((a) => !a.closest('.bids') && a.textContent.trim() && !/commishes\.com\/user\/profile|portfolio\./.test(a.href));
-    if (creatorA) { statsAuctionView.done = true; statsCreatorView('commishes', creatorA.textContent.trim(), m[1]); }
+    if (creatorA) {
+      statsAuctionView.done = true;
+      const title = ((document.querySelector('h1') || {}).textContent || '').trim();
+      statsCreatorView('commishes', creatorA.textContent.trim(), m[1], { title: title, url: location.origin + location.pathname });
+    }
   }
   if (/^\/auction\/show\//.test(location.pathname)) {
     let viewTimer = null;
