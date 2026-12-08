@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YCH.Commishes Price Sorter + Tier Chips
 // @namespace    https://ych.commishes.com/
-// @version      5.24
+// @version      5.25
 // @description  Price sort (loads ALL listings first), a "Sort by true cost" toggle, and price-tier chips (grouped by section, with a true-cost chip) inside each card
 // @match        https://ych.commishes.com/*
 // @grant        GM_getValue
@@ -294,12 +294,31 @@
   }
   // Read your bid history, then report. Bids not sent yet are sent without waiting the usual 2 hours.
   const statsHasUnsentBids = () => Object.values(GM_getValue('stats_bids', {}) || {}).some((b) => !b.sent);
+  // The stats page has a "Request fresh data" button: if it was pressed after our last report, report now
+  // (skipping the 2-hour wait). Checked at most every 5 minutes, only while a page of this site is open.
+  function statsCheckRefresh(then) {
+    const done = (v) => { try { then(!!v); } catch (e) {} };
+    try {
+      if (Date.now() - GM_getValue('stats_refresh_checked', 0) < 5 * 6e4) return done(false);
+      GM_setValue('stats_refresh_checked', Date.now());
+      const gm = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest
+        : (typeof GM !== 'undefined' && GM && GM.xmlHttpRequest) ? GM.xmlHttpRequest : null;
+      if (!gm) return done(false);
+      gm({
+        method: 'GET', url: STATS_URL.replace(/\/ping$/, '/refresh'), timeout: 10000,
+        onload: (r) => { let t = 0; try { t = JSON.parse(r.responseText).t || 0; } catch (e) {} done(t > GM_getValue('stats_last', 0)); },
+        onerror: () => done(false), ontimeout: () => done(false),
+      });
+    } catch (e) { done(false); }
+  }
   async function statsSyncThenPing() {
+    const asked = await new Promise((res) => statsCheckRefresh(res));
+    if (asked) GM_setValue('stats_bidsync', 0); // re-read bid history now too
     try { await statsBidSync(); } catch (e) {}
-    statsPing(statsHasUnsentBids());
+    statsPing(asked || statsHasUnsentBids());
   }
   setTimeout(statsSyncThenPing, 3000);
-  setInterval(statsSyncThenPing, 10 * 60000);
+  setInterval(statsSyncThenPing, 2 * 60000);
 
   // ================= Config =================
   const STORE_KEY = 'ych-price-sort-mode';
