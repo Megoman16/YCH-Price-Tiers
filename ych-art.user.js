@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YCH.art Price Tiers
 // @namespace    https://ych.art/
-// @version      1.28
+// @version      1.29
 // @description  Price tiers under each YCH.art card, equal row heights, optional "Load all" button, optional slow background prefetch, price sort + true-cost sort in the sort dropdown (sorts what is loaded, remembers your choice)
 // @match        https://ych.art/*
 // @grant        GM_getValue
@@ -183,10 +183,12 @@
   }
 
   let statsSending = false;
-  function statsPing() {
+  function statsPing(force) {
     try {
       // A new script version reports right away (so the stats page shows the update); otherwise every 2 hours
-      if (statsSending || (GM_getValue('stats_ver') === STATS_VERSION && Date.now() - GM_getValue('stats_last', 0) < STATS_PING_EVERY)) return;
+      // force: new bids were just found, so send them now (at most once a minute)
+      const since = Date.now() - GM_getValue('stats_last', 0);
+      if (statsSending || (GM_getValue('stats_ver') === STATS_VERSION && since < (force ? 6e4 : STATS_PING_EVERY))) return;
       statsFlush();
       let id = GM_getValue('stats_id');
       if (!id) { id = (crypto.randomUUID ? crypto.randomUUID() : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, (c) => (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16))); GM_setValue('stats_id', id); }
@@ -239,8 +241,7 @@
       });
     } catch (e) { statsSending = false; }
   }
-  setTimeout(statsPing, 3000);           // after the page has settled
-  setInterval(statsPing, 10 * 60000);    // and again while the page stays open
+  // (this script reads your bid history first, then reports: see statsBidSync below)
   // Auction pages: count a view for the auction's creator
   (function () {
     const m = location.pathname.match(/^\/auction\/(\d+)/);
@@ -275,13 +276,21 @@
         if (!id || !(amt > 0)) return;
         const status = (sum.match(/^(Winning|Outbid|Won|Lost)/i) || [])[1] || '';
         const media = g.querySelector('source[src], img[src]');
-        const creator = decodeURIComponent((((media && media.getAttribute('src')) || '').match(/\/auctions\/([^/]+)\//) || [])[1] || '');
+        let creator = (((media && media.getAttribute('src')) || '').match(/\/auctions\/([^/]+)\//) || [])[1] || '';
+        try { creator = decodeURIComponent(creator); } catch (e) {}
         statsBid('ychart', id, amt, creator, a.textContent.trim(), { url: 'https://ych.art/auction/' + id, status: status, won: /^won$/i.test(status) });
       });
       await sleep(800);
     }
   }
-  setTimeout(statsBidSync, 4000);
+  // Read your bid history, then report. Bids not sent yet are sent without waiting the usual 2 hours.
+  const statsHasUnsentBids = () => Object.values(GM_getValue('stats_bids', {}) || {}).some((b) => !b.sent);
+  async function statsSyncThenPing() {
+    try { await statsBidSync(); } catch (e) {}
+    statsPing(statsHasUnsentBids());
+  }
+  setTimeout(statsSyncThenPing, 3000);
+  setInterval(statsSyncThenPing, 10 * 60000);
 
   // ================= Config =================
   const TIERS_ON_KEY = 'ychart-tiers-on';
