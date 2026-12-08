@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YCH.art Price Tiers
 // @namespace    https://ych.art/
-// @version      1.31
+// @version      1.32
 // @description  Price tiers under each YCH.art card, equal row heights, optional "Load all" button, optional slow background prefetch, price sort + true-cost sort in the sort dropdown (sorts what is loaded, remembers your choice)
 // @match        https://ych.art/*
 // @grant        GM_getValue
@@ -255,7 +255,8 @@
     const tryView = () => {
       const a = Array.from(document.querySelectorAll('a[href^="/user/"], a[href^="https://ych.art/user/"]')).find((x) => !x.closest('header, nav') && x.textContent.trim());
       if (a) {
-        const title = ((document.querySelector('h1') || {}).textContent || document.title || '').trim();
+        // The page's only <h1> is the creator's name; the auction title is in the tab title ("Title - YCH.art")
+        const title = (document.title || '').replace(/\s*[-|]\s*YCH\.art\s*$/i, '').trim();
         statsCreatorView('ychart', a.textContent.trim(), m[1], { title: title, url: 'https://ych.art/auction/' + m[1] });
         return true;
       }
