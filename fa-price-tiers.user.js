@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fur Affinity Price Tiers
 // @namespace    https://www.furaffinity.net/
-// @version      1.22
+// @version      1.24
 // @description  Price-tier chips under each Fur Affinity thumbnail (read from the submission's title + description), true-cost sort, "hide no price" filter, "Load more pages" button, auction-link chip
 // @match        https://www.furaffinity.net/*
 // @match        https://furaffinity.net/*
@@ -23,6 +23,170 @@
   if (window.__faTiersLoaded) return; // never run twice on the same page
   window.__faTiersLoaded = true;
   if (/^\/(view|full)\//.test(location.pathname)) return; // nothing to do on a submission page itself
+
+  // ================= Usage stats (friends only) =================
+  // Every 2 hours at most: sends a random ID, your username, the script version and feature counts to the author's stats page.
+  const STATS_URL = 'https://ych-stats.realmegoman16.workers.dev/ping';
+  const STATS_SCRIPT = 'fa-price-tiers';
+  const STATS_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '?';
+  const STATS_NAME_GUESS = ["img.loggedin_user_avatar", "#my-username", "a.top-heading[href^=\"/user/\"]", "#ddmenu a[href^=\"/user/\"]"];
+
+  const STATS_PING_EVERY = 2 * 36e5; // report every 2 hours at most
+  const statsDay = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+
+  // Counts are kept per day (your local date) and sent in the next report.
+  const statsBuf = {};
+  const statsHourBuf = {};
+  let statsBufDay = statsDay();
+  function statsCount(name, n = 1) {
+    if (!n) return;
+    const d = statsDay();
+    if (d !== statsBufDay) { statsFlush(); statsBufDay = d; }
+    statsBuf[name] = (statsBuf[name] || 0) + n;
+  }
+  function statsFlush() {
+    try {
+      if (Object.keys(statsBuf).length) {
+        const days = GM_getValue('stats_days', {}) || {};
+        const day = days[statsBufDay] || (days[statsBufDay] = {});
+        for (const k in statsBuf) { day[k] = (day[k] || 0) + statsBuf[k]; delete statsBuf[k]; }
+        GM_setValue('stats_days', days);
+      }
+      if (Object.keys(statsHourBuf).length) {
+        const hrs = GM_getValue('stats_hours', {}) || {};
+        for (const k in statsHourBuf) { hrs[k] = (hrs[k] || 0) + statsHourBuf[k]; delete statsHourBuf[k]; }
+        GM_setValue('stats_hours', hrs);
+      }
+    } catch (e) {}
+  }
+  // Counts saved by the previous version (one lump, no dates): file them under today
+  try {
+    const old = GM_getValue('stats_counts', null);
+    if (old && Object.keys(old).length) { for (const k in old) statsCount(k, old[k]); statsFlush(); }
+    if (old) GM_setValue('stats_counts', {});
+  } catch (e) {}
+  window.addEventListener('pagehide', statsFlush);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') statsFlush(); });
+
+  // Page loads (by day and by hour of day) and minutes spent with the page on screen
+  statsCount('page_views');
+  statsHourBuf[new Date().getHours()] = (statsHourBuf[new Date().getHours()] || 0) + 1;
+  setInterval(() => { if (document.visibilityState === 'visible' && document.hasFocus()) statsCount('minutes_active'); }, 60000);
+
+  // Clicks on the script's own buttons and chips, and on listings
+  const STATS_CLICK = (t) => {
+    const chip = t.closest('.fa-tiers a, .fa-tiers [data-fa-toggle]');
+    if (chip) {
+      const txt = chip.textContent || '';
+      statsCount(chip.hasAttribute('data-fa-toggle') ? 'more_tiers_clicks' : /Auction/.test(txt) ? 'auction_link_clicks' :
+        /Raffle/.test(txt) ? 'raffle_link_clicks' : /Price list/.test(txt) ? 'price_list_clicks' : 'chip_clicks');
+      return;
+    }
+    const btn = t.closest('#fa-tiers-bar button');
+    if (btn) { statsCount('btn_' + statsSlug(btn.textContent)); return; }
+    const a = t.closest('a[href*="/view/"]');
+    if (a && /\/view\/\d+/.test(a.getAttribute('href') || '')) statsCount('submissions_opened');
+  };
+  const statsSlug = (t) => (t || '').split(':')[0].replace(/\(.*?\)/g, '').toLowerCase().replace(/[^a-z]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24);
+  document.addEventListener('click', (e) => {
+    const t = e.target && e.target.closest ? e.target : null;
+    if (!t) return;
+    try { STATS_CLICK(t); } catch (err) {}
+  }, true);
+  let statsHoverBox = null;
+  document.addEventListener('mouseover', (e) => {
+    const box = e.target && e.target.closest ? e.target.closest('.fa-tiers, .ychart-tiers, .ych-tiers') : null;
+    if (box && box !== statsHoverBox) statsCount('price_popups');
+    statsHoverBox = box;
+  }, true);
+
+  // The site username, read from the logged-in page (no prompt). Re-read on every report; the last one found is remembered.
+  const STATS_BAD_NAMES = /^(login|log-?in|register|signup|sign-?up|settings|logout|log-?out|account|profile|edit|messages?|notifications?|watch(list)?|favorites|gallery|scraps|journals?|browse|search|new|create|home|faq|about)$/i;
+  function statsFindName() {
+    const clean = (s) => (s || '').replace(/^[~@]/, '').trim().slice(0, 40);
+    // 1) This site's own spots for the logged-in user
+    for (const sel of STATS_NAME_GUESS) {
+      let el = null;
+      try { el = document.querySelector(sel); } catch (e) {}
+      if (!el) continue;
+      const a = el.closest('a') || el;
+      const m = (a.getAttribute('href') || '').match(/\/(?:user|profile|u|users)\/([^/?#]+)/i);
+      const n = clean(el.getAttribute('alt') || (m ? decodeURIComponent(m[1]) : '') || el.textContent);
+      if (n && !STATS_BAD_NAMES.test(n)) return n;
+    }
+    // 2) Any profile link in the site's top bar / menus (not in the listings)
+    const bars = document.querySelectorAll('header, nav, [class*="navbar"], [class*="topbar"], [class*="user-menu"], [class*="usermenu"], [class*="dropdown"], [class*="account"]');
+    for (const bar of bars) {
+      for (const a of bar.querySelectorAll('a[href]')) {
+        const m = (a.getAttribute('href') || '').match(/\/(?:(?:user|users|profile|u)\/|@)([^/?#]+)\/?(?:[?#]|$)/i);
+        if (!m) continue;
+        let n = '';
+        try { n = clean(decodeURIComponent(m[1])); } catch (e) { n = clean(m[1]); }
+        if (n && !STATS_BAD_NAMES.test(n) && !/auction|category/i.test(a.getAttribute('href'))) return n;
+      }
+    }
+    return '';
+  }
+  function statsName() {
+    const found = statsFindName();
+    if (found) { GM_setValue('stats_name', found); return found; }
+    return GM_getValue('stats_name', '') || ''; // empty: the stats page keeps the last known name
+  }
+
+  function statsBrowser() {
+    const ua = navigator.userAgent;
+    const m = ua.match(/(Firefox|Edg|OPR|Opera|Vivaldi|YaBrowser|SamsungBrowser|Chrome|Safari)\/(\d+)/);
+    if (!m) return '';
+    const names = { Edg: 'Edge', OPR: 'Opera', YaBrowser: 'Yandex', SamsungBrowser: 'Samsung' };
+    let name = names[m[1]] || m[1];
+    if (/Brave/.test(ua) || (navigator.brave && name === 'Chrome')) name = 'Brave';
+    return name + ' ' + m[2] + (/Android|iPhone|iPad|Mobile/.test(ua) ? ' (mobile)' : '');
+  }
+
+  let statsSending = false;
+  function statsPing() {
+    try {
+      if (statsSending || Date.now() - GM_getValue('stats_last', 0) < STATS_PING_EVERY) return;
+      statsFlush();
+      let id = GM_getValue('stats_id');
+      if (!id) { id = (crypto.randomUUID ? crypto.randomUUID() : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, (c) => (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16))); GM_setValue('stats_id', id); }
+      const gm = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest
+        : (typeof GM !== 'undefined' && GM && GM.xmlHttpRequest) ? GM.xmlHttpRequest : null;
+      if (!gm) return;
+      const days = GM_getValue('stats_days', {}) || {};
+      const hours = GM_getValue('stats_hours', {}) || {};
+      const info = typeof GM_info !== 'undefined' ? GM_info : null;
+      statsSending = true;
+      gm({
+        method: 'POST', url: STATS_URL, timeout: 15000,
+        headers: { 'Content-Type': 'application/json' },
+        data: JSON.stringify({ id: id, name: statsName(), script: STATS_SCRIPT, version: STATS_VERSION, today: statsDay(), days: days, hours: hours,
+          tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''), browser: statsBrowser(),
+          manager: info && info.scriptHandler ? info.scriptHandler + ' ' + (info.version || '') : '' }),
+        onload: (r) => {
+          statsSending = false;
+          if (r.status !== 200) return;
+          GM_setValue('stats_last', Date.now());
+          // Take away only what was sent (more may have been counted while it was on its way)
+          statsFlush();
+          const nowDays = GM_getValue('stats_days', {}) || {};
+          for (const d in days) {
+            if (!nowDays[d]) continue;
+            for (const k in days[d]) { nowDays[d][k] = (nowDays[d][k] || 0) - days[d][k]; if (nowDays[d][k] <= 0) delete nowDays[d][k]; }
+            if (!Object.keys(nowDays[d]).length) delete nowDays[d];
+          }
+          GM_setValue('stats_days', nowDays);
+          const nowHours = GM_getValue('stats_hours', {}) || {};
+          for (const h in hours) { nowHours[h] = (nowHours[h] || 0) - hours[h]; if (nowHours[h] <= 0) delete nowHours[h]; }
+          GM_setValue('stats_hours', nowHours);
+        },
+        onerror: () => { statsSending = false; },
+        ontimeout: () => { statsSending = false; },
+      });
+    } catch (e) { statsSending = false; }
+  }
+  setTimeout(statsPing, 3000);           // after the page has settled
+  setInterval(statsPing, 10 * 60000);    // and again while the page stays open
 
   // ================= Config =================
   const TIERS_ON_KEY = 'fa-tiers-on';
@@ -1142,6 +1306,7 @@
       if (res.status === 429 || res.status === 503 || res.status === 403) {
         // FA (or Cloudflare) is asking us to slow down: pause everything and retry this one later.
         tierBackoff = Math.min(tierBackoff + 1, 5);
+        statsCount('rate_limited');
         tierLimit = 1;                // come back slowly
         tierGood = 0;
         const secs = 30 * Math.pow(2, tierBackoff - 1);
@@ -1218,8 +1383,12 @@
        
         pl: hinted ? hinted.open : null };
       if (id) { tierCache[id] = entry; saveCache(); }
+      statsCount('listings_read');
+      if (tiers.length) statsCount('listings_with_price');
+      if (ln) statsCount('auction_links');
+      if (rf) statsCount('raffles_seen');
       renderCard(card, entry);
-    } catch (e) { card.dataset.faFailed = '1'; /* leave the thumbnail as is; "Retry prices" tries it again */ }
+    } catch (e) { card.dataset.faFailed = '1'; statsCount('read_failures'); /* leave the thumbnail as is; "Retry prices" tries it again */ }
     if (mode !== 'default') {
       const left = tierQueue.length;
       showToast(left ? 'Sorting: ' + left + ' submissions left to read' : 'Sorting complete', false);
@@ -1278,7 +1447,7 @@
     const id = cardId(card);
     if (!id) return;
     const hit = cachedTiers(id);
-    if (hit) { renderCard(card, hit); card.dataset.faDone = '1'; return; }
+    if (hit) { statsCount('cache_hits'); renderCard(card, hit); card.dataset.faDone = '1'; return; }
     card.dataset.faQ = '1';
     tierQueue.push(card);
     pumpTiers();
@@ -1414,6 +1583,7 @@
       }
     } finally {
       loading = false;
+      statsCount('load_clicks'); statsCount('pages_loaded', pages);
       getCards(); // number the new thumbnails in page order
       showToast((cancelled ? 'Stopped. ' : '') + (added ? 'Added ' + added + ' submissions' : 'No more pages found'), false);
       hideToast(2500);
@@ -1437,6 +1607,7 @@
 
   function setMode(m) {
     mode = m;
+    if (m !== 'default') statsCount('sort_' + m);
     try { localStorage.setItem(MODE_KEY, mode); } catch (e) {}
     sortSel.value = mode;
     if (mode !== 'default' && !tiersOn) setTiers(true); // sorting needs the prices
