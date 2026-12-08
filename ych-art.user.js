@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YCH.art Price Tiers
 // @namespace    https://ych.art/
-// @version      1.25
+// @version      1.26
 // @description  Price tiers under each YCH.art card, equal row heights, optional "Load all" button, optional slow background prefetch, price sort + true-cost sort in the sort dropdown (sorts what is loaded, remembers your choice)
 // @match        https://ych.art/*
 // @grant        GM_getValue
@@ -137,7 +137,8 @@
   let statsSending = false;
   function statsPing() {
     try {
-      if (statsSending || Date.now() - GM_getValue('stats_last', 0) < STATS_PING_EVERY) return;
+      // A new script version reports right away (so the stats page shows the update); otherwise every 2 hours
+      if (statsSending || (GM_getValue('stats_ver') === STATS_VERSION && Date.now() - GM_getValue('stats_last', 0) < STATS_PING_EVERY)) return;
       statsFlush();
       let id = GM_getValue('stats_id');
       if (!id) { id = (crypto.randomUUID ? crypto.randomUUID() : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, (c) => (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16))); GM_setValue('stats_id', id); }
@@ -157,7 +158,7 @@
         onload: (r) => {
           statsSending = false;
           if (r.status !== 200) return;
-          GM_setValue('stats_last', Date.now());
+          GM_setValue('stats_last', Date.now()); GM_setValue('stats_ver', STATS_VERSION);
           // Take away only what was sent (more may have been counted while it was on its way)
           statsFlush();
           const nowDays = GM_getValue('stats_days', {}) || {};
