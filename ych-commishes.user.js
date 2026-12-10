@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YCH.Commishes Price Sorter + Tier Chips
 // @namespace    https://ych.commishes.com/
-// @version      5.28
+// @version      5.29
 // @description  Price sort (loads ALL listings first), a "Sort by true cost" toggle, and price-tier chips (grouped by section, with a true-cost chip) inside each card
 // @match        https://ych.commishes.com/*
 // @grant        GM_getValue
@@ -574,6 +574,124 @@
     }
   }
 
+  // ---- Load all through the site's own data feed (no scrolling) ----
+  // When you scroll, ych.commishes asks for "/category/<name>.json?order=<sort>&limit=<id of the last listing>" and gets
+  // the next batch as data. Load all follows that same chain to the end and builds the missing cards from a copy of a
+  // card already on the page, so they look and work exactly like the site's own. Falls back to scrolling if it fails.
+  const FEED_MAX_CALLS = 150;   // 150 batches of ~20 = up to ~3000 listings
+  const FEED_GAP_MS = 150;      // short pause between batches, to go easy on the site
+  function feedUrl(lastId) {
+    const m = location.pathname.match(/^\/category\/([^/]+)\/?$/);
+    if (!m && location.pathname !== '/') return null;
+    const base = m ? '/category/' + m[1] + '.json' : '/.json';
+    let order = new URLSearchParams(location.search).get('order') || '';
+    if (!/^(heat|time|new)$/.test(order)) {
+      const sel = findSortSelect();
+      order = sel && /^(heat|time|new)$/.test(sel.value) ? sel.value : 'heat';
+    }
+    return base + '?order=' + order + (lastId ? '&limit=' + encodeURIComponent(lastId) : '');
+  }
+  const pathOf = (h) => (h || '').replace(/^https?:\/\/[^/]+/, '');
+  function relTime(endsunix) {
+    const mins = Math.round((endsunix * 1000 - Date.now()) / 6e4);
+    if (mins <= 0) return 'ended';
+    if (mins < 60) return mins + ' minute' + (mins === 1 ? '' : 's');
+    const h = Math.round(mins / 60);
+    if (h < 48) return 'about ' + h + ' hour' + (h === 1 ? '' : 's');
+    return Math.round(h / 24) + ' days';
+  }
+  // A card already on the page, without "Sponsor" / "%" badges, to copy
+  function pickTemplate() {
+    const cards = getCards().filter((c) => c.querySelector('a[href*="/auction/show/"] > img'));
+    return cards.find((c) => { const a = c.querySelector('a[href*="/auction/show/"]'); return a && a.firstElementChild && a.firstElementChild.tagName === 'IMG'; }) || cards[0] || null;
+  }
+  const RATING = [['s', 'Safe'], ['q', 'Questionable'], ['e', 'Explicit']];
+  function buildCard(tpl, it) {
+    const card = tpl.cloneNode(true);
+    delete card.dataset.ychOrig; delete card.dataset.ychTierDone; delete card.dataset.ychTierQ; delete card.dataset.ychTierObs;
+    card.querySelectorAll('.ych-tiers').forEach((e) => e.remove());
+    ['user', 'userid', 'subtitle', 'startbid', 'ends', 'endsrel', 'started', 'adult', 'heat', 'thumb'].forEach((k) => card.removeAttribute(k));
+    const a = card.querySelector('a[href*="/auction/show/"]');
+    a.setAttribute('href', it.url);
+    a.setAttribute('data-endsunix', String(it.endsunix || ''));
+    while (a.firstElementChild && a.firstElementChild.tagName !== 'IMG') a.firstElementChild.remove(); // badges
+    const imgs = a.querySelectorAll('img');
+    const art = imgs[0];
+    if (art) {
+      const useAlt = /adult=plz/.test(tpl.querySelector('a img').getAttribute('src') || '');
+      art.setAttribute('src', (useAlt ? it.altThumb : it.thumb) || it.thumb || '');
+      art.style.backgroundColor = it.avgColor || '';
+      art.setAttribute('loading', 'lazy');
+    }
+    if (imgs[1] && it.userImg) imgs[1].setAttribute('src', it.userImg);
+    const head = a.querySelector('[title]');
+    if (head) {
+      head.setAttribute('title', it.title || '');
+      const sp = head.querySelectorAll('span');
+      if (sp[0]) sp[0].textContent = it.userName || '';
+      if (sp[1]) sp[1].textContent = it.title || '';
+    }
+    const price = a.querySelector('[data-bid-on]');
+    if (price) {
+      price.id = 'bid-on-' + it.id;
+      price.setAttribute('data-bid-on', String(it.id));
+      price.textContent = '$' + Number(it.bid || it.startbid || 0).toFixed(2);
+    }
+    const timeRow = price ? price.parentElement.nextElementSibling : null;
+    if (timeRow) {
+      const sp = timeRow.querySelectorAll('span');
+      if (sp[0]) sp[0].textContent = relTime(it.endsunix);
+      const r = RATING[Number(it.rating) || 0] || RATING[0];
+      if (sp[1]) { sp[1].className = 'cr rating-' + (Number(it.rating) || 0); sp[1].title = r[1]; sp[1].textContent = r[0]; }
+    }
+    return card;
+  }
+  // Returns true when the feed worked (even if nothing was missing), false to fall back to scrolling
+  async function feedLoad() {
+    const tpl = pickTemplate();
+    if (!tpl || !feedUrl()) return false;
+    const grid = tpl.parentElement;
+    const have = new Set(getCards().map((c) => pathOf(cardHref(c))));
+    let lastId = null, calls = 0, added = 0;
+    while (calls < FEED_MAX_CALLS && !cancelled) {
+      let j;
+      try {
+        const r = await fetch(feedUrl(lastId), { credentials: 'same-origin' });
+        if (!r.ok) return calls > 0;
+        j = await r.json();
+      } catch (e) { return calls > 0; }
+      calls++;
+      const items = (j && Array.isArray(j.payload)) ? j.payload : null;
+      if (!items) return calls > 1;
+      if (!items.length) break;
+      let fresh = 0;
+      const frag = document.createDocumentFragment();
+      items.forEach((it) => {
+        if (!it || !it.url || (it.removed && it.removed !== 'null')) return;
+        if (have.has(it.url)) return;
+        have.add(it.url);
+        fresh++;
+        try { frag.appendChild(buildCard(tpl, it)); } catch (e) {}
+      });
+      if (!fresh && lastId) break; // the page didn't move on (e.g. the Featured front page has no more)
+      if (frag.childNodes.length) { applying = true; grid.appendChild(frag); added += fresh; setTimeout(() => { applying = false; }, 100); }
+      showToast('Loading all listings… ' + getCards().length + ' found', true);
+      lastId = items[items.length - 1].id;
+      await sleep(FEED_GAP_MS);
+    }
+    statsCount('feed_batches', calls);
+    return true;
+  }
+  // The site's own scrolling can add listings we already loaded: keep only the first card of each
+  function dedupeCards() {
+    const seen = new Set();
+    getCards().forEach((c) => {
+      const h = pathOf(cardHref(c));
+      if (!h) return;
+      if (seen.has(h)) c.remove(); else seen.add(h);
+    });
+  }
+
   async function loadAll() {
     if (loading) return;
     loading = true;
@@ -581,8 +699,8 @@
     statsCount('load_all');
     try {
       showToast('Loading all listings…', true);
-      await scrollLoad();
-      if (!cancelled) await pageLoad();
+      const viaFeed = await feedLoad();
+      if (!viaFeed && !cancelled) { await scrollLoad(); if (!cancelled) await pageLoad(); }
     } finally {
       loading = false;
       const n = getCards().length;
@@ -1523,6 +1641,7 @@
   const observer = new MutationObserver(() => {
     if (applying || loading) return;
     ensureOptions();
+    dedupeCards();
     clearTimeout(scanTimer);
     scanTimer = setTimeout(observeTierCards, 300);
   });
