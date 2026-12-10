@@ -1,9 +1,9 @@
 // ==UserScript==
-// @name         YCH.Commishes Price Sorter + Tier Chips
-// @namespace    https://ych.commishes.com/
-// @version      5.28
-// @description  Price sort (loads ALL listings first), a "Sort by true cost" toggle, and price-tier chips (grouped by section, with a true-cost chip) inside each card
-// @match        https://ych.commishes.com/*
+// @name         YCH.art Price Tiers
+// @namespace    https://ych.art/
+// @version      1.34
+// @description  Price tiers under each YCH.art card, equal row heights, optional "Load all" button, optional slow background prefetch, price sort + true-cost sort in the sort dropdown (sorts what is loaded, remembers your choice)
+// @match        https://ych.art/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_xmlhttpRequest
@@ -12,19 +12,19 @@
 // @author       Megoman16
 // @homepageURL  https://github.com/Megoman16/YCH-Price-Tiers
 // @supportURL   https://github.com/Megoman16/YCH-Price-Tiers/issues
-// @updateURL    https://raw.githubusercontent.com/Megoman16/YCH-Price-Tiers/main/ych-commishes.user.js
-// @downloadURL  https://raw.githubusercontent.com/Megoman16/YCH-Price-Tiers/main/ych-commishes.user.js
+// @updateURL    https://raw.githubusercontent.com/Megoman16/YCH-Price-Tiers/main/ych-art.user.js
+// @downloadURL  https://raw.githubusercontent.com/Megoman16/YCH-Price-Tiers/main/ych-art.user.js
 // ==/UserScript==
 
 (function () {
   'use strict';
-  if (window.__ychCommishesLoaded) return; // never run twice on the same page
-  window.__ychCommishesLoaded = true;
+  if (window.__ychartTiersLoaded) return; // never run twice on the same page
+  window.__ychartTiersLoaded = true;
 
   // ================= Usage stats (friends only) =================
   // Every 2 hours at most: sends a random ID, your username, the script version and feature counts to the author's stats page.
   const STATS_URL = 'https://ych-stats.realmegoman16.workers.dev/ping';
-  const STATS_SCRIPT = 'ych-commishes';
+  const STATS_SCRIPT = 'ych-art';
   const STATS_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '?';
   const STATS_NAME_GUESS = [];
 
@@ -71,11 +71,11 @@
   setInterval(() => { if (document.visibilityState === 'visible' && document.hasFocus()) statsCount('minutes_active'); }, 60000);
 
   // Clicks on the script's own buttons and chips, and on listings
-  const STATS_BTN_RE = /^(Load all|Price tiers|Sort by true cost|Clear cache)/;
+  const STATS_BTN_RE = /^(Load all|Price tiers|Sort by true cost|Prefetch|Clear cache)/;
   const STATS_CLICK = (t) => {
     const btn = t.closest('button');
     if (btn && STATS_BTN_RE.test((btn.textContent || '').trim())) { statsCount('btn_' + statsSlug(btn.textContent)); return; }
-    const a = t.closest('a[href*="/auction/show/"]');
+    const a = t.closest('a[href*="/auction/"]');
     if (a) statsCount('auctions_opened');
   };
   const statsSlug = (t) => (t || '').split(':')[0].replace(/\(.*?\)/g, '').toLowerCase().replace(/[^a-z]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24);
@@ -257,58 +257,50 @@
   }
   // (this script reads your bid history first, then reports: see statsBidSync below)
   // Auction pages: count a view for the auction's creator
-  function statsAuctionView() {
-    const m = location.pathname.match(/^\/auction\/show\/([A-Za-z0-9]+)/);
-    const box = m && document.getElementById('auction');
-    if (!box || statsAuctionView.done) return;
-    const creatorA = Array.from(box.querySelectorAll('a[href*="/user/"]')).find((a) => !a.closest('.bids') && a.textContent.trim() && !/commishes\.com\/user\/profile|portfolio\./.test(a.href));
-    if (creatorA) {
-      statsAuctionView.done = true;
-      const title = ((document.querySelector('h1') || {}).textContent || '').trim();
-      statsCreatorView('commishes', creatorA.textContent.trim(), m[1], { title: title, url: location.origin + location.pathname });
-    }
-  }
-  if (/^\/auction\/show\//.test(location.pathname)) {
-    let viewTimer = null;
-    setTimeout(statsAuctionView, 1500);
-    const mo = new MutationObserver(() => { clearTimeout(viewTimer); viewTimer = setTimeout(() => { statsAuctionView(); if (statsAuctionView.done) mo.disconnect(); }, 800); });
-    mo.observe(document.body, { childList: true, subtree: true });
-  }
+  (function () {
+    const m = location.pathname.match(/^\/auction\/(\d+)/);
+    if (!m) return;
+    const tryView = () => {
+      const a = Array.from(document.querySelectorAll('a[href^="/user/"], a[href^="https://ych.art/user/"]')).find((x) => !x.closest('header, nav') && x.textContent.trim());
+      if (a) {
+        // The page's only <h1> is the creator's name; the auction title is in the tab title ("Title - YCH.art")
+        const title = (document.title || '').replace(/\s*[-|]\s*YCH\.art\s*$/i, '').trim();
+        statsCreatorView('ychart', a.textContent.trim(), m[1], { title: title, url: 'https://ych.art/auction/' + m[1] });
+        return true;
+      }
+      return false;
+    };
+    if (!tryView()) setTimeout(tryView, 2000);
+  })();
 
-  // Your bids: read from your own bid history (ych.commishes.com/bids/history), which lists your bid on every
-  // auction, its creator and whether you won. Only your highest bid per auction is kept.
+  // Your bids: read from your own bids pages (ych.art/bids for current, ?sort=1 for past), which show your bid on
+  // each auction and whether you're winning / outbid / won / lost. Only your highest bid per auction is kept.
   async function statsBidSync() {
     const last = GM_getValue('stats_bidsync', 0);
-    const onAuction = /^\/(auction\/show|bids)\//.test(location.pathname);
+    const onAuction = /^\/(auction|bids)\b/.test(location.pathname);
     if (Date.now() - last < (onAuction ? 2 * 6e4 : 30 * 6e4)) return;
     GM_setValue('stats_bidsync', Date.now());
-    const first = !GM_getValue('stats_bidsync_full', false);
-    let pages = 1;
-    for (let page = 1; page <= Math.min(pages, first ? 15 : 2); page++) {
-      let j;
+    for (const url of ['/bids', '/bids?sort=1']) {
+      let doc;
       try {
-        const r = await fetch('/bids/history.json?page=' + page, { credentials: 'same-origin' });
-        if (!r.ok) return; // not logged in
-        j = await r.json();
+        const r = await fetch(url, { credentials: 'same-origin' });
+        if (!r.ok || /\/login/.test(r.url)) return; // not logged in
+        doc = new DOMParser().parseFromString(await r.text(), 'text/html');
       } catch (e) { return; }
-      if (!j || j.status !== 'OK' || !Array.isArray(j.payload)) return;
-      pages = j.pages || 1;
-      j.payload.forEach((e) => {
-        const a = e.auction || {};
-        const code = ((a.url || '').match(/\/auction\/show\/([A-Za-z0-9]+)/) || [])[1];
-        const amt = Number(e.bid);
-        if (!code || !(amt > 0)) return;
-        // Your own name (for the stats page) when your bid is the top one
-        if (e.top && e.top.id === e.id && e.top.user && e.top.user.name && !GM_getValue('stats_name', '')) GM_setValue('stats_name', String(e.top.user.name).slice(0, 40));
-        const ended = a.endsunix && a.endsunix * 1000 < Date.now();
-        const leading = e.top && Number(e.top.bid) <= amt;
-        statsBid('commishes', code, amt, a.userName || '', a.title || '', {
-          url: 'https://ych.commishes.com' + a.url, won: !!e.winner || (ended && leading),
-          status: ended ? (e.winner || leading ? 'Won' : 'Lost') : (leading ? 'Winning' : 'Outbid'), t: (e.created || 0) * 1000 || Date.now() });
+      doc.querySelectorAll('.bid-group').forEach((g) => {
+        const a = g.querySelector('.auction-title a[href*="/auction/"]');
+        const id = a && ((a.getAttribute('href') || '').match(/\/auction\/(\d+)/) || [])[1];
+        const sum = ((g.querySelector('.summary-right') || {}).textContent || '').replace(/\s+/g, ' ').trim();
+        const amt = parseFloat(((sum.match(/\$\s?([\d,]+(?:\.\d+)?)/) || [])[1] || '').replace(/,/g, ''));
+        if (!id || !(amt > 0)) return;
+        const status = (sum.match(/^(Winning|Outbid|Won|Lost)/i) || [])[1] || '';
+        const media = g.querySelector('source[src], img[src]');
+        let creator = (((media && media.getAttribute('src')) || '').match(/\/auctions\/([^/]+)\//) || [])[1] || '';
+        try { creator = decodeURIComponent(creator); } catch (e) {}
+        statsBid('ychart', id, amt, creator, a.textContent.trim(), { url: 'https://ych.art/auction/' + id, status: status, won: /^won$/i.test(status) });
       });
-      if (page < pages) await sleep(800);
+      await sleep(800);
     }
-    GM_setValue('stats_bidsync_full', true);
   }
   // Read your bid history, then report. Bids not sent yet are sent without waiting the usual 2 hours.
   const statsHasUnsentBids = () => Object.values(GM_getValue('stats_bids', {}) || {}).some((b) => !b.sent);
@@ -339,147 +331,132 @@
   setInterval(statsSyncThenPing, 2 * 60000);
 
   // ================= Config =================
-  const STORE_KEY = 'ych-price-sort-mode';
-  const TIERS_ON_KEY = 'ych-tiers-on';
-  const SORT_KEY = 'ych-truecost-sort-on';
-  const TIERS_CACHE_KEY = 'ych-tiers-cache-v9';
-  try { localStorage.removeItem('ych-tiers-cache-v7'); localStorage.removeItem('ych-tiers-cache-v8'); } catch (e) {} // old cache read these listings without their tiers
-  const VAL_ASC = '__price_asc';
-  const VAL_DESC = '__price_desc';
-  const MAX_SCROLL_ROUNDS = 200;
-  const MAX_PAGES = 60;
-  const SCROLL_DELAY = 800;
-  const STABLE_ROUNDS_TO_STOP = 3;
-  const TIER_CONCURRENCY = 2;       // simultaneous description fetches
-  const TIER_GAP_MS = 400;          // pause between fetches
+  const TIERS_ON_KEY = 'ychart-tiers-on';
+  const MODE_KEY = 'ychart-sort-mode';
+  const OLD_SORT_KEY = 'ychart-sort-on'; // v1.3 true-cost toggle, migrated below
+  const TIERS_CACHE_KEY = 'ychart-tiers-cache-v10';
+  try { localStorage.removeItem('ychart-tiers-cache-v8'); localStorage.removeItem('ychart-tiers-cache-v9'); } catch (e) {} // old cache read these listings without their tiers
+  const PREFETCH_KEY = 'ychart-prefetch-on';
+  const PREFETCH_GAP_MS = 1500;     // one background fetch at a time, this far apart
+  const VAL_PRICE_ASC = '__price_asc';
+  const VAL_PRICE_DESC = '__price_desc';
+  const VAL_COST_ASC = '__cost_asc';
+  const VALUE_TO_MODE = {};
+  VALUE_TO_MODE[VAL_PRICE_ASC] = 'price_asc';
+  VALUE_TO_MODE[VAL_PRICE_DESC] = 'price_desc';
+  VALUE_TO_MODE[VAL_COST_ASC] = 'cost_asc';
+  const MODE_TO_VALUE = {};
+  Object.keys(VALUE_TO_MODE).forEach((v) => { MODE_TO_VALUE[VALUE_TO_MODE[v]] = v; });
+
+  const TIER_CONCURRENCY = 2;
+  const TIER_GAP_MS = 400;
   const TIER_CACHE_DAYS = 7;        // fallback when an auction's end time can't be read
   const MAX_CACHE_DAYS = 14;        // never keep an entry longer than this, even if the auction runs longer
   const TIER_CACHE_MAX = 1500;
   const CACHE_SAVE_DELAY = 5000;
-  const MAX_CHIPS = 30;
-  const MAX_ROWS = 4;               // most chip rows to try per card when the card can't grow
-  const MAX_ROWS_TALL = 14;         // most chip rows when the card is allowed to grow
+  const MAX_LOAD_ROUNDS = 300;
+  const MAX_PAGES = 60;
+  const SCROLL_DELAY = 800;
+  const STABLE_ROUNDS_TO_STOP = 3;
 
-  let mode = 'default';
-  try { mode = localStorage.getItem(STORE_KEY) || 'default'; } catch (e) {}
   let tiersOn = true;
   try { tiersOn = (localStorage.getItem(TIERS_ON_KEY) || '1') === '1'; } catch (e) {}
-  let sortOn = false;
-  try { sortOn = localStorage.getItem(SORT_KEY) === '1'; } catch (e) {}
 
-  let applying = false;
+  // mode: 'default' | 'price_asc' | 'price_desc' | 'cost_asc'
+  let mode = 'default';
+  try {
+    mode = localStorage.getItem(MODE_KEY) || (localStorage.getItem(OLD_SORT_KEY) === '1' ? 'cost_asc' : 'default');
+  } catch (e) {}
+  if (mode !== 'default' && !MODE_TO_VALUE[mode]) mode = 'default';
+
+  let prefetchOn = false;
+  try { prefetchOn = localStorage.getItem(PREFETCH_KEY) === '1'; } catch (e) {}
+
+  // Layout timing, readable from the console: __ychartStats
+  const stats = window.__ychartStats = { relayouts: 0, lastMs: 0, maxMs: 0, totalMs: 0, cards: 0, cacheHits: 0, fetches: 0 };
+
   let loading = false;
   let cancelled = false;
-  let origCounter = 0;
-
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // ================= Page detection =================
-  function findSortSelect() {
-    return Array.from(document.querySelectorAll('select')).find((s) =>
-      Array.from(s.options).some((o) => /ending soon|newest first/i.test(o.textContent))
-    );
-  }
-  function isListingUrl() {
-    const p = location.pathname;
-    if (/^\/(auction|account|home|user|settings)\//.test(p)) return false;
-    return p === '/' || /^\/category\//.test(p);
-  }
-  function isListingPage() { return !!findSortSelect() || isListingUrl(); }
-
   // ================= Card helpers =================
+  const isGoLink = (a) => /^go to auction$/i.test((a.textContent || '').trim());
+
   function cardFromLink(a) {
+    const t = a.closest('.auction-tile2');
+    if (t) return t; // fast path
+    const stop = a.ownerDocument.body;
     let el = a;
-    while (el.parentElement && el.parentElement.children.length === 1) el = el.parentElement;
+    while (el.parentElement && el.parentElement !== stop) {
+      const p = el.parentElement;
+      const n = Array.from(p.querySelectorAll('a')).filter(isGoLink).length;
+      if (n > 1) break;
+      el = p;
+    }
     return el;
   }
 
+  // root defaults to the live page (result cached briefly); pass a parsed document to read another page's cards
+  let cardsCache = null, cardsCacheAt = 0;
+  function invalidateCards() { cardsCache = null; }
+
   function getCards(root) {
+    const live = !root;
+    if (live && cardsCache && Date.now() - cardsCacheAt < 400) return cardsCache.filter((c) => c.isConnected);
     root = root || document;
     const cards = [];
     const seen = new Set();
-    root.querySelectorAll('a[href*="/auction/show/"]').forEach((a) => {
-      if (a.closest && a.closest('.ych-tiers')) return;
+    root.querySelectorAll('a').forEach((a) => {
+      if (!isGoLink(a) || a.closest('.ychart-tiers')) return;
       const el = cardFromLink(a);
       if (seen.has(el)) return;
       seen.add(el);
-      if (root === document && el.dataset.ychOrig === undefined) el.dataset.ychOrig = String(origCounter++);
       cards.push(el);
     });
+    if (live) { cardsCache = cards; cardsCacheAt = Date.now(); }
     return cards;
   }
 
   function cardHref(card) {
-    const a = card.matches && card.matches('a[href*="/auction/show/"]')
-      ? card : card.querySelector('a[href*="/auction/show/"]');
+    const go = Array.from(card.querySelectorAll('a')).find(isGoLink);
+    const a = go || card.querySelector('a[href*="/auction/"]');
     return a ? a.getAttribute('href') : null;
   }
 
   function auctionId(href) {
-    const m = (href || '').match(/\/auction\/show\/([A-Za-z0-9]+)/);
+    const m = (href || '').match(/\/auction\/(\d+)/);
     return m ? m[1] : null;
   }
 
-  // The element that shows the current price (a text node like "$25.00").
-  function findPriceEl(card) {
+  // Current bid / auto-buy prices as printed on the card ("Bid $45 ... AB $350").
+  function cardText(card) {
+    let txt = '';
     const w = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
     let n;
     while ((n = w.nextNode())) {
-      if (n.parentElement && n.parentElement.closest('.ych-tiers')) continue;
-      if (/^\s*\$\s?\d[\d,]*(\.\d+)?\s*$/.test(n.textContent)) return n.parentElement;
+      if (n.parentElement && n.parentElement.closest('.ychart-tiers')) continue;
+      txt += n.textContent + ' ';
     }
+    return txt;
+  }
+  function dollars(seg) {
+    return Array.from((seg || '').matchAll(/\$\s?([\d,]+(?:\.\d+)?)/g)).map((m) => parseFloat(m[1].replace(/,/g, '')));
+  }
+  function cardPrices(card) {
+    const txt = cardText(card);
+    const b = txt.match(/\bBid\b([\s\S]*?)(?=\bAB\b|\bWatch\b|\bHide\b|$)/);
+    const a = txt.match(/\bAB\b([\s\S]*?)(?=\bBid\b|\bWatch\b|\bHide\b|$)/);
+    return { bid: dollars(b && b[1]), ab: dollars(a && a[1]) };
+  }
+
+  // The card's current price, used by the plain price sort: lowest current bid,
+  // else the auction price read from the listing page, else the lowest Buy now.
+  function currentPrice(card) {
+    const cur = cardPrices(card);
+    if (cur.bid.length) return Math.min.apply(null, cur.bid);
+    if (card._ychartAuc) return card._ychartAuc;
+    if (cur.ab.length) return Math.min.apply(null, cur.ab);
     return null;
-  }
-
-  function getPrice(card) {
-    const pe = findPriceEl(card);
-    const src = pe ? pe.textContent : (card.textContent || '');
-    const m = src.match(/\$\s?([\d,]+(?:\.\d+)?)/);
-    return m ? parseFloat(m[1].replace(/,/g, '')) : null;
-  }
-
-  // ================= Sorting =================
-  // Order of precedence: "Sort by true cost" (if on), else the dropdown's price mode, else the original order.
-  const costKey = (c) => c._ychCost === undefined ? 1e10 : (c._ychCost === null ? 1e9 : c._ychCost);
-
-  function applySort() {
-    applying = true;
-    try {
-      const groups = new Map();
-      getCards().forEach((c) => {
-        const p = c.parentElement;
-        if (!groups.has(p)) groups.set(p, []);
-        groups.get(p).push(c);
-      });
-      groups.forEach((items, parent) => {
-        if (items.length < 2) return;
-        const withPrice = items.map((c) => ({ c, p: (sortOn || mode === 'default') ? 0 : getPrice(c) }));
-        withPrice.sort((a, b) => {
-          if (sortOn) return costKey(a.c) - costKey(b.c); // stable: ties keep their current order
-          if (mode === 'default') return Number(a.c.dataset.ychOrig) - Number(b.c.dataset.ychOrig);
-          if (a.p === null && b.p === null) return 0;
-          if (a.p === null) return 1;
-          if (b.p === null) return -1;
-          return mode === 'asc' ? a.p - b.p : b.p - a.p;
-        });
-        const sorted = withPrice.map((x) => x.c);
-        if (sorted.every((el, i) => el === items[i])) return;
-        const before = items[0].previousSibling;
-        const frag = document.createDocumentFragment();
-        sorted.forEach((el) => frag.appendChild(el));
-        parent.insertBefore(frag, before ? before.nextSibling : parent.firstChild);
-      });
-    } finally {
-      setTimeout(() => { applying = false; }, 100);
-    }
-  }
-
-  // While tiers are still being read, re-sort at most every ~1.2s so cards don't jump constantly.
-  let sortTimer = null;
-  function scheduleSort() {
-    if (!sortOn) return;
-    clearTimeout(sortTimer);
-    sortTimer = setTimeout(applySort, 1200);
   }
 
   // ================= Toast =================
@@ -488,20 +465,21 @@
     if (!toast) {
       toast = document.createElement('div');
       toast.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:999999;display:flex;gap:10px;align-items:center;padding:10px 14px;border-radius:10px;background:rgba(30,30,30,.94);color:#fff;font:13px system-ui,sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.4)';
-      toast.innerHTML = '<span class="ych-msg"></span><button style="cursor:pointer;border:0;border-radius:6px;padding:5px 9px;background:#c0392b;color:#fff;font:inherit">Stop</button>';
+      toast.innerHTML = '<span class="m"></span><button style="cursor:pointer;border:0;border-radius:6px;padding:5px 9px;background:#c0392b;color:#fff;font:inherit">Stop</button>';
       toast.querySelector('button').onclick = () => { cancelled = true; };
       document.body.appendChild(toast);
     }
-    toast.querySelector('.ych-msg').textContent = text;
+    toast.querySelector('.m').textContent = text;
     toast.querySelector('button').style.display = withStop ? '' : 'none';
     toast.style.display = 'flex';
   }
   function hideToast(delay) { setTimeout(() => { if (toast) toast.style.display = 'none'; }, delay || 0); }
 
   // ================= Load everything =================
-  function findLoadMoreButton() {
-    return Array.from(document.querySelectorAll('button, a, [role="button"]')).find((el) => {
-      if (el.offsetParent === null) return false;
+  // Three strategies, in order: infinite scroll + "Show more" buttons, then "Next page" links.
+  function findShowMore() {
+    return Array.from(document.querySelectorAll('button, a, [role="button"], div, span')).find((el) => {
+      if (el.offsetParent === null || el.children.length > 1) return false;
       const t = (el.textContent || '').trim();
       return /^(load|show|see|view)\s+more\b/i.test(t) || /^more$/i.test(t);
     });
@@ -523,29 +501,33 @@
   }
 
   async function scrollLoad() {
+    invalidateCards();
     let last = getCards().length;
     let stable = 0;
-    for (let i = 0; i < MAX_SCROLL_ROUNDS && !cancelled; i++) {
-      const btn = findLoadMoreButton();
+    for (let i = 0; i < MAX_LOAD_ROUNDS && !cancelled; i++) {
+      const btn = findShowMore();
       if (btn) btn.click();
       window.scrollTo(0, document.documentElement.scrollHeight);
       await sleep(SCROLL_DELAY / 2);
-      window.scrollBy(0, -400);
+      window.scrollBy(0, -400); // nudge so scroll-triggered loaders fire again
       await sleep(100);
       window.scrollTo(0, document.documentElement.scrollHeight);
       await sleep(SCROLL_DELAY / 2);
+      invalidateCards();
       const count = getCards().length;
       showToast('Loading all listings… ' + count + ' found', true);
-      if (count === last && !btn) { if (++stable >= STABLE_ROUNDS_TO_STOP) break; }
+      if (count === last) { if (++stable >= (btn ? 4 : STABLE_ROUNDS_TO_STOP)) break; }
       else { stable = 0; last = count; }
     }
   }
 
   async function pageLoad() {
+    invalidateCards();
     const existing = new Set(getCards().map(cardHref));
     let url = findNextUrl(document, location.href);
     let pages = 0;
     while (url && pages < MAX_PAGES && !cancelled) {
+      invalidateCards();
       pages++;
       showToast('Loading page ' + (pages + 1) + '… ' + existing.size + ' found', true);
       let doc;
@@ -569,6 +551,7 @@
         ref.parentElement.insertBefore(node, ref.nextSibling);
         ref = node;
       });
+      invalidateCards();
       url = findNextUrl(doc, url);
       await sleep(400);
     }
@@ -585,20 +568,27 @@
       if (!cancelled) await pageLoad();
     } finally {
       loading = false;
+      invalidateCards();
       const n = getCards().length;
-      showToast(cancelled ? 'Stopped at ' + n + ' listings' : 'Loaded ' + n + ' listings', false);
+      const sorting = mode !== 'default';
+      showToast(cancelled ? 'Stopped at ' + n + ' listings' + (sorting ? '. Sorting those' : '') : 'Loaded ' + n + ' listings', false);
       hideToast(2500);
       refreshTierObservers();
     }
   }
 
+  // ================= Sort mode =================
   async function setMode(newMode) {
     if (newMode !== 'default') statsCount('sort_' + newMode);
     mode = newMode;
-    try { localStorage.setItem(STORE_KEY, mode); } catch (e) {}
-    if (mode === 'default') { cancelled = true; applySort(); return; }
-    await loadAll();
-    if (mode === newMode) { applySort(); window.scrollTo(0, 0); }
+    try { localStorage.setItem(MODE_KEY, mode); } catch (e) {}
+    updateSortBtn();
+    syncSelect();
+    if (mode === 'default') { cancelled = true; refreshTierObservers(); return; }
+    if (mode === 'cost_asc' && !tiersOn) setTiers(true); // true cost needs tier data
+    // Sorts whatever is already on the page (no scrolling, no loading more).
+    // For true cost this also queues every card on the page so its tiers get read.
+    refreshTierObservers();
   }
 
   // ================= Tier parsing =================
@@ -614,7 +604,7 @@
          .replace(/\*+/g, '')
          .replace(/^[\s\-–—:=~>≥≤+*•.,/]+|[\s\-–—:=~>≥≤+*•.,/]+$/g, '')
          .trim();
-    return s.length > 40 ? s.slice(0, 39).trimEnd() + '…' : s;
+    return s.length > 60 ? s.slice(0, 59).trimEnd() + '…' : s;
   }
 
   // A line with no price that looks like a section title: "BUST:", "Half-body", "ICONS"
@@ -866,14 +856,12 @@
     return res;
   }
 
-  function nodeText(n) {
-    if (n.nodeType === 3) return n.textContent;
-    if (n.nodeType !== 1 || /^(SCRIPT|STYLE)$/.test(n.tagName)) return '';
-    const c = n.cloneNode(true);
+  function nodeText(el) {
+    const c = el.cloneNode(true);
     c.querySelectorAll('script,style').forEach((e) => e.remove());
     c.querySelectorAll('br').forEach((b) => b.replaceWith('\n'));
     c.querySelectorAll('p,div,li,tr,h1,h2,h3,h4,h5,h6').forEach((e) => e.append('\n'));
-    return c.textContent + (/^(P|DIV|LI|UL|OL)$/.test(n.tagName) ? '\n' : '');
+    return c.textContent;
   }
 
   // Walks down the tree to the smallest element whose text contains `key`
@@ -891,40 +879,14 @@
     return (el.textContent || '').length > 8000 ? '' : nodeText(el);
   }
 
-  // Two ways to find the real description (the meta tag is truncated and has its line breaks flattened):
-  //  A) the smallest element whose text contains the start of the meta summary
-  //  B) everything after the page's <h1> up to the next heading
-  // Whichever is at least as long as the meta text wins; otherwise the meta text itself is used.
+  // The meta description is truncated and has its line breaks flattened, so find the real
+  // description block: the smallest element whose text contains the start of that summary.
   function extractDescription(doc) {
     const metaEl = doc.querySelector('meta[property="og:description"]') || doc.querySelector('meta[name="description"]');
     const meta = metaEl ? (metaEl.getAttribute('content') || '') : '';
-
     const key = meta.replace(/(\.{3}|…)\s*$/, '').replace(/\s+/g, '').slice(0, 60);
-    const a = key.length >= 8 ? smallestContaining(doc, key) : '';
-
-    let b = '';
-    const h1 = doc.querySelector('h1');
-    if (h1) {
-      const parts = [];
-      let n = h1.nextSibling;
-      for (let g = 0; n && g < 50; g++, n = n.nextSibling) {
-        if (n.nodeType === 1 && /^H[1-6]$/.test(n.tagName)) break;
-        parts.push(nodeText(n));
-      }
-      b = parts.join('\n').split(/Samples\s+These are examples/i)[0];
-    }
-
-    if (a.length && a.length >= meta.length) return a;
-    if (b.length && b.length >= meta.length) return b;
-    return meta;
-  }
-
-  // "True cost": the higher of the most expensive tier (top of a range counts; add-ons and AB-only tiers don't)
-  // and the current price. No tiers -> current price. null = no price info at all.
-  function trueCost(tiers, price) {
-    const tierMax = tiers.filter((t) => !t.add && !t.ab).reduce((m, t) => Math.max(m, t.hi || t.p), 0);
-    const c = Math.max(tierMax, price || 0);
-    return c > 0 ? c : null;
+    const best = key.length >= 8 ? smallestContaining(doc, key) : '';
+    return best.length >= meta.length ? best : meta;
   }
 
   // ================= Tier cache =================
@@ -1019,269 +981,259 @@
     return Math.min(Math.max(now + left, now + 6e4), now + MAX_CACHE_DAYS * 864e5);
   }
 
-  // ================= Tier rendering =================
-  const style = document.createElement('style');
-  style.textContent =
-    '.ych-tiers{display:flex;flex-wrap:wrap;gap:4px;margin:3px 0;overflow:hidden;cursor:help;position:relative}' +
-    '.ych-tiers.ych-clipped::after{content:"+ more";position:absolute;right:0;bottom:0;background:#fff;color:#14306e;font-size:11px;line-height:16px;font-weight:600;padding:1px 4px 1px 8px;box-shadow:-8px 0 6px #fff}' +
-    '.ych-tier{flex:0 1 auto;min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;display:inline-flex;align-items:center;gap:4px;font-size:11px;line-height:16px;padding:1px 7px;border-radius:10px;background:#e8eefc;color:#1f2d4d;border:1px solid #c5d3f7;white-space:nowrap}' +
-    '.ych-tier b{font-weight:700;color:#14306e}' +
-    '.ych-tier.ych-add{background:#f0f0f0;border-color:#d4d4d4;color:#444}' +
-    '.ych-tier.ych-add b{color:#333}' +
-    '.ych-tier.ych-ab{background:#ece6fa;border-color:#cdbff0;color:#3b2a6b}' +
-    '.ych-tier.ych-ab b{color:#3b2a6b}' +
-    '.ych-tier.ych-cost{background:#fff1d6;border-color:#f0c36d;color:#6b4300}' +
-    '.ych-tier.ych-cost b{color:#6b4300}' +
-    '.ych-lbl{min-width:0;max-width:150px;overflow:hidden;text-overflow:ellipsis}' +
-    '.ych-sec{flex:0 0 100%;box-sizing:border-box;height:20px;line-height:20px;padding:0 2px;font-size:10px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:#5b6784;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
-    '#ych-pop{position:fixed;z-index:2147483647;display:none;pointer-events:none;max-width:min(380px,92vw);box-sizing:border-box;background:#fff;color:#1c1c1c;border:1px solid #c9cfdd;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.25);padding:6px 10px;font:12px/1.4 system-ui,sans-serif;text-align:left}' +
-    '#ych-pop div{white-space:normal;overflow-wrap:anywhere;padding:3px 0}' +
-    '#ych-pop div+div{border-top:1px solid #eceff5}' +
-    '.ych-tiers-off .ych-tiers{display:none!important}';
-  document.head.appendChild(style);
-  document.documentElement.classList.toggle('ych-tiers-off', !tiersOn);
+  // ================= Rendering =================
+  // Inline styles only (the site's CSP can block injected <style> elements)
+  const CSS = {
+    box: 'flex:0 0 100%;width:100%;box-sizing:border-box;padding:5px 6px 7px;background:rgba(0,0,0,.28);border-top:1px solid rgba(255,255,255,.12);text-align:left;font:11px/16px system-ui,sans-serif;color:#eee;cursor:help',
+    row: 'display:flex;flex-wrap:wrap;gap:3px;margin:2px 0',
+    head: 'font-weight:700;font-size:10px;letter-spacing:.05em;text-transform:uppercase;opacity:.8;margin:6px 0 1px',
+    chip: 'display:inline-flex;align-items:baseline;gap:4px;max-width:100%;box-sizing:border-box;padding:0 7px;border-radius:10px;background:#b3261e;color:#fff;border:1px solid rgba(255,255,255,.3);white-space:normal;text-align:left',
+    add: 'background:#555',
+    bid: 'background:#1f7a46',
+    ab: 'background:#2a62c9',
+    cost: 'background:#b36b00',
+    pop: 'position:fixed;z-index:2147483647;display:none;pointer-events:none;max-width:min(420px,92vw);box-sizing:border-box;background:#222;color:#fff;border:1px solid rgba(255,255,255,.25);border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.5);padding:6px 10px;font:12px/1.4 system-ui,sans-serif;text-align:left',
+    b: 'font-weight:700;white-space:nowrap',
+    lbl: 'min-width:0;font-weight:400;overflow-wrap:anywhere'
+  };
 
-  function fmtPrice(p) { return '$' + (Number.isInteger(p) ? p : p.toFixed(2)); }
+  const fmtPrice = (p) => '$' + (Number.isInteger(p) ? p : p.toFixed(2));
 
-  // Floating panel that shows every full tier line, wrapped, on hover.
-  let pop = null;
-  function getPop() {
-    if (!pop) {
-      pop = document.createElement('div');
-      pop.id = 'ych-pop';
-      document.body.appendChild(pop);
-      window.addEventListener('scroll', hidePop, { passive: true });
-    }
-    return pop;
-  }
-  function showPop(box) {
-    const lines = box._lines || [];
-    if (!lines.length) return;
-    const el = getPop();
-    el.textContent = '';
-    lines.forEach((l) => { const d = document.createElement('div'); d.textContent = l; el.appendChild(d); });
-    el.style.display = 'block';
-    const r = box.getBoundingClientRect();
-    const w = el.offsetWidth, h = el.offsetHeight;
-    let left = Math.min(Math.max(8, r.left), window.innerWidth - w - 8);
-    let top = r.bottom + 4;
-    if (top + h > window.innerHeight - 8) top = r.top - h - 4;
-    if (top < 8) top = 8;
-    el.style.left = left + 'px';
-    el.style.top = top + 'px';
-  }
-  function hidePop() { if (pop) pop.style.display = 'none'; }
-
-  // ---- Fit as many chip rows as the card can hold without breaking its layout ----
-  function findArtRect(card) {
-    let best = null, bestArea = 0;
-    card.querySelectorAll('img').forEach((im) => {
-      const r = im.getBoundingClientRect();
-      const a = r.width * r.height;
-      if (a > bestArea) { bestArea = a; best = r; }
-    });
-    if (bestArea >= 15000) return best;
-    card.querySelectorAll('div, a, span').forEach((el) => {
-      if (el.closest('.ych-tiers')) return;
-      const r = el.getBoundingClientRect();
-      const a = r.width * r.height;
-      if (a <= bestArea || a < 15000) return;
-      if (getComputedStyle(el).backgroundImage !== 'none') { bestArea = a; best = r; }
-    });
-    return best;
-  }
-
-  function hasOverlap(box, card, art) {
-    const cr = card.getBoundingClientRect();
-    const br = box.getBoundingClientRect();
-    if (br.bottom > cr.bottom + 1) return true; // chips spill out of the card
-    if (!art) return false;
-    const w = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
-    const range = document.createRange();
-    let n;
-    while ((n = w.nextNode())) {
-      if (!n.textContent.trim()) continue;
-      if (n.parentElement && n.parentElement.closest('.ych-tiers')) continue;
-      range.selectNodeContents(n);
-      for (const rc of range.getClientRects()) {
-        if (rc.width <= 0 || rc.height <= 0) continue;
-        // text pushed up so it straddles / sits in the bottom of the artwork
-        if (rc.top < art.bottom - 2 && rc.bottom > art.bottom - 24 && rc.left < art.right && rc.right > art.left) return true;
-      }
-    }
-    return false;
-  }
-
-  // Does this card now collide with a neighbouring card (e.g. the row below)?
-  function nearbyOverlap(card) {
-    const cr = card.getBoundingClientRect();
-    const check = (sib) => {
-      const r = sib.getBoundingClientRect();
-      if (!r.width || !r.height) return false;
-      const ox = Math.min(cr.right, r.right) - Math.max(cr.left, r.left);
-      const oy = Math.min(cr.bottom, r.bottom) - Math.max(cr.top, r.top);
-      return ox > 4 && oy > 4;
-    };
-    let sib = card.previousElementSibling;
-    for (let i = 0; sib && i < 16; i++, sib = sib.previousElementSibling) if (check(sib)) return true;
-    sib = card.nextElementSibling;
-    for (let i = 0; sib && i < 16; i++, sib = sib.nextElementSibling) if (check(sib)) return true;
-    return false;
-  }
-
-  function revertTall(box) {
-    if (box._revertTall) { box._revertTall(); box._revertTall = null; }
-  }
-
-  // Let the card (and the containers between it and the chips) grow to fit their content.
-  // Keeps the change only if the layout still looks right; otherwise undoes it.
-  function tryTall(box, card) {
-    const chain = [];
-    for (let el = box.parentElement; el && el !== card.parentElement && el !== document.body; el = el.parentElement) chain.push(el);
-    const props = ['height', 'max-height'];
-    const saved = [];
-    chain.forEach((el) => props.forEach((pr) =>
-      saved.push([el, pr, el.style.getPropertyValue(pr), el.style.getPropertyPriority(pr)])));
-    const parent = card.parentElement;
-    const isGrid = !!parent && /grid/.test(getComputedStyle(parent).display);
-    const gridSaved = isGrid
-      ? [parent.style.getPropertyValue('grid-auto-rows'), parent.style.getPropertyPriority('grid-auto-rows')]
-      : null;
-
-    const revert = () => {
-      saved.forEach(([el, pr, v, pri]) => {
-        if (v) el.style.setProperty(pr, v, pri); else el.style.removeProperty(pr);
-      });
-      if (isGrid) {
-        if (gridSaved[0]) parent.style.setProperty('grid-auto-rows', gridSaved[0], gridSaved[1]);
-        else parent.style.removeProperty('grid-auto-rows');
-      }
-    };
-
-    chain.forEach((el) => {
-      el.style.setProperty('height', 'auto', 'important');
-      el.style.setProperty('max-height', 'none', 'important');
-    });
-    if (isGrid) parent.style.setProperty('grid-auto-rows', 'auto', 'important');
-
-    const bb = box.getBoundingClientRect().bottom;
-    const contained = chain.every((el) => bb <= el.getBoundingClientRect().bottom + 1);
-    const ok = contained && !hasOverlap(box, card, findArtRect(card)) && !nearbyOverlap(card);
-    if (!ok) { revert(); return false; }
-    box._revertTall = revert;
-    return true;
-  }
-
-  function fitChips(box) {
-    const card = box._card;
-    if (!box.isConnected || !card) return;
-    const chip = box.firstElementChild;
-    if (!chip) return;
-    revertTall(box);
-
-    const gap = 4;
-    const rowH = chip.getBoundingClientRect().height || 20;
-    const maxH = (r) => r * rowH + (r - 1) * gap;
-    box.style.maxHeight = 'none';
-    const natural = Math.max(1, Math.round((box.scrollHeight + gap) / (rowH + gap)));
-
-    // 0) Everything already fits without touching the card.
-    let rows = Math.min(MAX_ROWS_TALL, natural);
-    box.style.maxHeight = maxH(rows) + 'px';
-    if (!hasOverlap(box, card, findArtRect(card))) {
-      box.classList.toggle('ych-clipped', box.scrollHeight > maxH(rows) + 1);
-      return;
-    }
-
-    // 1) Preferred: make the card itself taller so all rows fit.
-    if (natural > 1 && tryTall(box, card)) {
-      box.classList.toggle('ych-clipped', box.scrollHeight > maxH(rows) + 1);
-      return;
-    }
-
-    // 2) Fallback: fewer rows, as many as the fixed-size card can hold.
-    rows = Math.min(MAX_ROWS, natural);
-    const art = findArtRect(card);
-    for (;;) {
-      box.style.maxHeight = maxH(rows) + 'px';
-      if (rows <= 1 || !hasOverlap(box, card, art)) break;
-      rows--;
-    }
-    box.classList.toggle('ych-clipped', box.scrollHeight > maxH(rows) + 1);
-  }
-
-  let resizeTimer = null;
-  window.addEventListener('resize', () => {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => document.querySelectorAll('.ych-tiers').forEach(fitChips), 300);
-  });
-
-  function makeChip(strong, label, cls) {
+  function makeChip(strong, label, extraCss) {
     const chip = document.createElement('span');
-    chip.className = 'ych-tier' + (cls ? ' ' + cls : '');
+    chip.style.cssText = CSS.chip + (extraCss ? ';' + extraCss : '');
     const b = document.createElement('b');
+    b.style.cssText = CSS.b;
     b.textContent = strong;
     chip.appendChild(b);
     if (label) {
       const l = document.createElement('span');
-      l.className = 'ych-lbl';
+      l.style.cssText = CSS.lbl;
       l.textContent = label;
       chip.appendChild(l);
     }
     return chip;
   }
 
-  function renderTiers(card, entry) {
-    applying = true; // our own DOM edit, not something to react to
-    try {
-      card.querySelectorAll('.ych-tiers').forEach((e) => e.remove());
-      const tiers = ((entry && entry.tiers) || []).slice(0, MAX_CHIPS);
-      let price = getPrice(card);
-      if (price === null && entry && entry.auc) price = entry.auc;
-      card._ychCost = trueCost(tiers, price);
-      // No tier list in the description? Still show the true cost chip (it falls back to the current price).
-      if (!tiers.length && !card._ychCost) { scheduleSort(); return; }
-
-      const box = document.createElement('div');
-      box.className = 'ych-tiers';
-
-      if (card._ychCost) box.appendChild(makeChip(fmtPrice(card._ychCost), 'true cost', 'ych-cost'));
-
-      let lastSection = null;
-      tiers.forEach((t) => {
-        if (t.section && t.section !== lastSection) {
-          const h = document.createElement('div');
-          h.className = 'ych-sec';
-          h.textContent = t.section;
-          box.appendChild(h);
-        }
-        lastSection = t.section;
-        box.appendChild(makeChip(
-          (t.add ? '+' : '') + fmtPrice(t.p) + (t.hi ? '–' + fmtPrice(t.hi) : '') + (t.plus ? '+' : ''),
-          t.label,
-          t.add ? 'ych-add' : (t.ab ? 'ych-ab' : '')
-        ));
-      });
-
-      box._lines = Array.from(new Set(tiers.map((t) => t.line.replace(/\s+/g, ' ').trim())));
-      box.addEventListener('mouseenter', () => showPop(box));
-      box.addEventListener('mouseleave', hidePop);
-
-      const pe = findPriceEl(card);
-      if (pe) pe.after(box); else card.appendChild(box);
-      box._card = card;
-      requestAnimationFrame(() => fitChips(box));
-      setTimeout(() => fitChips(box), 700); // images may finish loading and shift layout
-      card.querySelectorAll('img').forEach((im) => {
-        if (!im.complete) im.addEventListener('load', () => fitChips(box), { once: true });
-      });
-      scheduleSort();
-    } finally {
-      setTimeout(() => { applying = false; }, 100);
+  let pop = null;
+  function showPop(box) {
+    const lines = box._lines || [];
+    if (!lines.length) return;
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.style.cssText = CSS.pop;
+      document.body.appendChild(pop);
+      window.addEventListener('scroll', hidePop, { passive: true });
     }
+    pop.textContent = '';
+    lines.forEach((l, i) => {
+      const d = document.createElement('div');
+      d.textContent = l;
+      d.style.cssText = 'white-space:normal;overflow-wrap:anywhere;padding:3px 0' + (i ? ';border-top:1px solid rgba(255,255,255,.15)' : '');
+      pop.appendChild(d);
+    });
+    pop.style.display = 'block';
+    const r = box.getBoundingClientRect();
+    const w = pop.offsetWidth, h = pop.offsetHeight;
+    const left = Math.min(Math.max(8, r.left), window.innerWidth - w - 8);
+    let top = r.bottom + 4;
+    if (top + h > window.innerHeight - 8) top = r.top - h - 4;
+    pop.style.left = left + 'px';
+    pop.style.top = Math.max(8, top) + 'px';
+  }
+  function hidePop() { if (pop) pop.style.display = 'none'; }
+
+  function countPrices(list) {
+    const m = new Map();
+    list.forEach((p) => m.set(p, (m.get(p) || 0) + 1));
+    return Array.from(m.entries());
   }
 
-  // ================= Tier fetching (lazy, only for cards on screen; all cards when sorting) =================
+  // "True cost": the higher of the most expensive tier (top of a range counts; add-ons and AB-only tiers don't)
+  // and the current bid. No tiers -> current bid. Buy now / AB is ignored. null = no price info.
+  function trueCost(tiers, cur) {
+    const tierMax = tiers.filter((t) => !t.add && !t.ab).reduce((m, t) => Math.max(m, t.hi || t.p), 0);
+    const bid = cur.bid.length ? Math.max.apply(null, cur.bid) : 0;
+    const c = Math.max(tierMax, bid);
+    return c > 0 ? c : null;
+  }
+
+  function renderCard(card, entry) {
+    const slow = !!card._ychartPrefetch;
+    card._ychartPrefetch = false;
+    card.querySelectorAll('.ychart-tiers').forEach((e) => e.remove());
+    const tiers = (entry && entry.tiers) || [];
+    const cur = cardPrices(card);
+    card._ychartAuc = (entry && entry.auc) || null;
+    if (!cur.bid.length && !cur.ab.length && entry && entry.auc) cur.bid = [entry.auc];
+    card._ychartCost = trueCost(tiers, cur);
+    if (!tiers.length && !cur.bid.length && !cur.ab.length) { scheduleEqualize(slow); return; }
+
+    const box = document.createElement('div');
+    box.className = 'ychart-tiers';
+    box.style.cssText = CSS.box + (tiersOn ? '' : ';display:none');
+
+    if (cur.bid.length || cur.ab.length) {
+      const row = document.createElement('div');
+      row.style.cssText = CSS.row;
+      countPrices(cur.bid).forEach(([p, n]) => row.appendChild(makeChip('Bid', fmtPrice(p) + (n > 1 ? ' ×' + n : ''), CSS.bid)));
+      countPrices(cur.ab).forEach(([p, n]) => row.appendChild(makeChip('Buy now', fmtPrice(p) + (n > 1 ? ' ×' + n : ''), CSS.ab)));
+      if (card._ychartCost) row.appendChild(makeChip('True cost', fmtPrice(card._ychartCost), CSS.cost));
+      box.appendChild(row);
+    }
+
+    // Group tiers by section (in order of first appearance)
+    const groups = new Map();
+    tiers.forEach((t) => {
+      if (!groups.has(t.section)) groups.set(t.section, []);
+      groups.get(t.section).push(t);
+    });
+    groups.forEach((list, section) => {
+      if (section) {
+        const h = document.createElement('div');
+        h.style.cssText = CSS.head;
+        h.textContent = section;
+        box.appendChild(h);
+      } else if (cur.bid.length || cur.ab.length) {
+        const h = document.createElement('div');
+        h.style.cssText = CSS.head;
+        h.textContent = 'Tiers';
+        box.appendChild(h);
+      }
+      const row = document.createElement('div');
+      row.style.cssText = CSS.row;
+      list.forEach((t) => row.appendChild(makeChip((t.add ? '+' : '') + fmtPrice(t.p) + (t.hi ? '–' + fmtPrice(t.hi) : '') + (t.plus ? '+' : ''), t.label, t.add ? CSS.add : (t.ab ? CSS.ab : ''))));
+      box.appendChild(row);
+    });
+
+    box._lines = Array.from(new Set(tiers.map((t) => t.line.replace(/\s+/g, ' ').trim())));
+    box.addEventListener('mouseenter', () => showPop(box));
+    box.addEventListener('mouseleave', hidePop);
+
+    // Let the card grow so the block shows in full
+    card.style.setProperty('height', 'auto', 'important');
+    card.style.setProperty('max-height', 'none', 'important');
+    card.style.setProperty('overflow', 'visible', 'important');
+    card.appendChild(box);
+    card.querySelectorAll('img').forEach((im) => {
+      if (!im.complete) im.addEventListener('load', () => scheduleEqualize(slow), { once: true });
+    });
+    scheduleEqualize(slow);
+  }
+
+  // ================= Row layout =================
+  // The site lays cards out with its own masonry code and doesn't expect them to grow.
+  // So we take over positioning: every pass restores the site's own styles, measures the
+  // natural layout (columns + card widths), then re-places the cards in clean rows where
+  // each row is as tall as its tallest card. With a sort mode on, the cards are placed in
+  // sorted order instead of the site's order (the page's DOM order is never touched).
+  const ROW_GAP = 12;
+  const LAYOUT_PROPS = ['position', 'left', 'top', 'transform', 'margin', 'width', 'min-height', 'height', 'max-height', 'align-self', 'transition'];
+  let eqTimer = null, eqTimer2 = null;
+
+  // Coalesced. The bigger the page, the less often we re-place every card:
+  // delay grows with the card count, and background prefetch results wait even longer.
+  function scheduleEqualize(slow) {
+    const busy = tierQueue.length > 0 || tierActive > 0;
+    const n = cardsCache ? cardsCache.length : 0;
+    let delay = busy ? 1500 : 250;
+    delay += Math.min(3000, n * 2);
+    if (slow) delay = Math.max(delay, 5000);
+    if (!eqTimer) eqTimer = setTimeout(() => { eqTimer = null; relayout(); }, delay);
+    // second pass for lazy images / the site's own layout, only worthwhile on small pages
+    if (!busy && n < 200 && !eqTimer2) eqTimer2 = setTimeout(() => { eqTimer2 = null; relayout(); }, 900);
+  }
+
+  function saveStyles(el, props) {
+    el._ychartOrig = {};
+    props.forEach((p) => { el._ychartOrig[p] = [el.style.getPropertyValue(p), el.style.getPropertyPriority(p)]; });
+  }
+  function restoreStyles(el) {
+    if (!el._ychartOrig) return;
+    Object.keys(el._ychartOrig).forEach((p) => {
+      const v = el._ychartOrig[p];
+      if (v[0]) el.style.setProperty(p, v[0], v[1]); else el.style.removeProperty(p);
+    });
+    el._ychartOrig = null;
+  }
+  const imp = (el, p, v) => el.style.setProperty(p, v, 'important');
+
+  function relayout() {
+    const t0 = performance.now();
+    const all = getCards().filter((c) => c.offsetParent !== null);
+    if (!all.length) return;
+    const parent = all[0].parentElement;
+    const cards = all.filter((c) => c.parentElement === parent);
+
+    // 1) back to the site's own layout
+    cards.forEach(restoreStyles);
+    restoreStyles(parent);
+    cards.forEach((c) => saveStyles(c, LAYOUT_PROPS));
+    saveStyles(parent, ['position', 'height', 'min-height']);
+
+    // 2) natural size of each card (content height), plus the site's columns and widths
+    cards.forEach((c) => { imp(c, 'height', 'auto'); imp(c, 'min-height', '0'); imp(c, 'max-height', 'none'); imp(c, 'align-self', 'start'); });
+    const pr = parent.getBoundingClientRect();
+    const info = cards.map((c) => {
+      const r = c.getBoundingClientRect();
+      const cs = getComputedStyle(c);
+      const pad = cs.boxSizing === 'content-box'
+        ? parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom) + parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth)
+        : 0;
+      return { c: c, x: r.left - pr.left - parent.clientLeft, y: r.top - pr.top - parent.clientTop, h: r.height, w: cs.width, pad: pad };
+    });
+    const xs = Array.from(new Set(info.map((i) => Math.round(i.x)))).sort((a, b) => a - b);
+    const lefts = [];
+    xs.forEach((x) => { if (!lefts.length || x - lefts[lefts.length - 1] > 8) lefts.push(x); });
+    const n = lefts.length;
+    if (!n) return;
+    const startY = Math.max(0, Math.min.apply(null, info.map((i) => i.y)));
+
+    // Optional ordering. Array.sort is stable, so ties keep the site's order.
+    if (mode === 'cost_asc') {
+      // true cost, lowest first; unknown (tiers not read yet) last, known-but-no-price just before
+      const key = (i) => i.c._ychartCost === undefined ? 1e10 : (i.c._ychartCost === null ? 1e9 : i.c._ychartCost);
+      info.sort((a, b) => key(a) - key(b));
+    } else if (mode === 'price_asc' || mode === 'price_desc') {
+      const dir = mode === 'price_asc' ? 1 : -1;
+      info.forEach((i) => { i.pr = currentPrice(i.c); });
+      info.sort((a, b) => {
+        if (a.pr === null && b.pr === null) return 0;
+        if (a.pr === null) return 1;
+        if (b.pr === null) return -1;
+        return dir * (a.pr - b.pr);
+      });
+    }
+
+    // 3) place in rows (left to right)
+    let y = startY;
+    for (let i = 0; i < info.length; i += n) {
+      const row = info.slice(i, i + n);
+      const rowH = Math.ceil(Math.max.apply(null, row.map((r) => r.h)));
+      row.forEach((r, j) => {
+        imp(r.c, 'position', 'absolute');
+        imp(r.c, 'left', lefts[j] + 'px');
+        imp(r.c, 'top', y + 'px');
+        imp(r.c, 'transform', 'none');
+        imp(r.c, 'transition', 'none');
+        imp(r.c, 'margin', '0');
+        imp(r.c, 'width', r.w);
+        imp(r.c, 'min-height', (rowH - r.pad) + 'px');
+      });
+      y += rowH + ROW_GAP;
+    }
+    if (getComputedStyle(parent).position === 'static') imp(parent, 'position', 'relative');
+    imp(parent, 'height', Math.ceil(y + 8) + 'px');
+    imp(parent, 'min-height', '0');
+    const dt = performance.now() - t0;
+    stats.relayouts++; stats.lastMs = Math.round(dt); stats.maxMs = Math.max(stats.maxMs, Math.round(dt));
+    stats.totalMs += Math.round(dt); stats.cards = cards.length;
+  }
+
+  let resizeTimer = null;
+  window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(scheduleEqualize, 300); });
+
+  // ================= Tier fetching (lazy, only for cards on screen; all cards for true-cost sort) =================
   const tierQueue = [];
   let tierActive = 0;
   let tierPausedUntil = 0;
@@ -1295,7 +1247,6 @@
       const url = new URL(href, location.href).href;
       const res = await fetch(url, { credentials: 'same-origin', priority: 'low' });
       if (res.status === 429 || res.status === 503 || res.status === 403) {
-        // The site is asking us to slow down: pause everything and retry this card later.
         tierBackoff = Math.min(tierBackoff + 1, 5);
         statsCount('rate_limited');
         const secs = 30 * Math.pow(2, tierBackoff - 1);
@@ -1311,18 +1262,19 @@
       const desc = extractDescription(doc);
       const tiers = parseTiers(desc);
       const am = ((doc.body && doc.body.textContent) || '').match(/Auction Price\s*-?\s*\$\s?([\d,]+(?:\.\d+)?)/i);
+      stats.fetches++;
       const entry = { t: Date.now(), exp: cacheExpiry(card), tiers: tiers, d: desc.slice(0, DESC_KEEP), pv: PARSER_VERSION, auc: am ? parseFloat(am[1].replace(/,/g, '')) : null };
       if (id) { tierCache[id] = entry; saveCache(); }
       statsCount('listings_read');
       if (tiers.length) statsCount('listings_with_tiers');
-      renderTiers(card, entry);
+      renderCard(card, entry);
     } catch (e) { /* leave card as is */ }
-    if (sortOn) {
+    if (mode === 'cost_asc') {
       const left = tierQueue.length;
       showToast(left ? 'Sorting: ' + left + ' listings left to read' : 'Sorting complete', false);
-      if (!left) { hideToast(2000); clearTimeout(sortTimer); applySort(); }
+      if (!left) hideToast(2000);
     }
-    if (!tierQueue.includes(card)) card.dataset.ychTierDone = '1';
+    if (!tierQueue.includes(card)) card.dataset.ychartDone = '1';
   }
 
   function pumpTiers() {
@@ -1342,12 +1294,12 @@
   }
 
   function enqueueTiers(card) {
-    if (card.dataset.ychTierDone || card.dataset.ychTierQ) return;
+    if (card.dataset.ychartDone || card.dataset.ychartQ) return;
     const id = auctionId(cardHref(card));
     if (!id) return;
     const hit = cachedTiers(id);
-    if (hit) { statsCount('cache_hits'); renderTiers(card, hit); card.dataset.ychTierDone = '1'; return; }
-    card.dataset.ychTierQ = '1';
+    if (hit) { statsCount('cache_hits'); stats.cacheHits++; renderCard(card, hit); card.dataset.ychartDone = '1'; return; }
+    card.dataset.ychartQ = '1';
     tierQueue.push(card);
     pumpTiers();
   }
@@ -1367,7 +1319,7 @@
   let cachedRaf = 0;
   function renderCachedNow(cards) {
     cards.forEach((c) => {
-      if (c.dataset.ychTierDone || c.dataset.ychTierQ) return;
+      if (c.dataset.ychartDone || c.dataset.ychartQ) return;
       const id = auctionId(cardHref(c));
       if (id && cachedTiers(id)) cachedPending.push(c);
     });
@@ -1375,74 +1327,103 @@
   }
   function drainCached() {
     cachedRaf = 0;
-    cachedPending.splice(0, 30).forEach((c) => { if (c.isConnected && !c.dataset.ychTierDone) enqueueTiers(c); });
+    cachedPending.splice(0, 30).forEach((c) => { if (c.isConnected && !c.dataset.ychartDone) enqueueTiers(c); });
     if (cachedPending.length) cachedRaf = requestAnimationFrame(drainCached);
   }
 
   function observeTierCards() {
-    if (!tiersOn || !isListingPage()) return;
+    if (!tiersOn || /^\/auction\//.test(location.pathname)) return;
     renderCachedNow(getCards());
-    if (sortOn && !loading) getCards().forEach(enqueueTiers);
+    if (mode === 'cost_asc' && !loading) getCards().forEach(enqueueTiers);
     getCards().forEach((c) => {
-      if (c.dataset.ychTierObs || c.dataset.ychTierDone) return;
-      c.dataset.ychTierObs = '1';
+      if (c.dataset.ychartObs || c.dataset.ychartDone) return;
+      c.dataset.ychartObs = '1';
       io.observe(c);
     });
   }
 
   function refreshTierObservers() {
-    // After a load-all (which scrolls past everything), drop the stale queue and
-    // re-watch every card so only what's actually on screen gets fetched
-    // (or every card, when sorting by true cost).
     io.disconnect();
     tierQueue.length = 0;
-    getCards().forEach((c) => { delete c.dataset.ychTierObs; delete c.dataset.ychTierQ; });
+    invalidateCards();
+    getCards().forEach((c) => { delete c.dataset.ychartObs; delete c.dataset.ychartQ; });
     observeTierCards();
+    scheduleEqualize();
+  }
+
+  // ================= Background prefetch =================
+  // Slowly reads tiers for every listing on the page that isn't cached yet, one at a time,
+  // so later visits and the true-cost sort find them ready. Pauses while the tab is hidden,
+  // while anything else is loading, and during a site back-off.
+  let prefetchTimer = null;
+  function uncachedCards() {
+    return getCards().filter((c) => !c.dataset.ychartDone && !c.dataset.ychartQ && auctionId(cardHref(c)) && !cachedTiers(auctionId(cardHref(c))));
+  }
+  function updatePrefetchBtn(left) {
+    prefetchBtn.textContent = 'Prefetch: ' + (prefetchOn ? 'On' + (left ? ' (' + left + ' left)' : '') : 'Off');
+  }
+  function prefetchTick() {
+    prefetchTimer = null;
+    if (!prefetchOn) return;
+    const idle = tiersOn && !loading && document.visibilityState === 'visible' &&
+      tierQueue.length === 0 && tierActive === 0 && Date.now() >= tierPausedUntil && !/^\/auction\//.test(location.pathname);
+    if (idle) {
+      const todo = uncachedCards();
+      updatePrefetchBtn(todo.length);
+      if (todo.length) {
+        const card = todo[0];
+        card._ychartPrefetch = true;
+        enqueueTiers(card);
+      }
+    }
+    prefetchTimer = setTimeout(prefetchTick, PREFETCH_GAP_MS);
+  }
+  function setPrefetch(on) {
+    if (on) statsCount('prefetch_on');
+    prefetchOn = on;
+    try { localStorage.setItem(PREFETCH_KEY, on ? '1' : '0'); } catch (e) {}
+    clearTimeout(prefetchTimer); prefetchTimer = null;
+    updatePrefetchBtn(0);
+    if (on) prefetchTick();
   }
 
   // ================= Buttons + dropdown =================
   const BTN_CSS = 'margin-left:8px;padding:4px 8px;border-radius:6px;border:1px solid rgba(128,128,128,.5);background:transparent;color:inherit;font:inherit;font-size:13px;cursor:pointer';
 
-  const loadBtn = document.createElement('button');
-  loadBtn.style.cssText = BTN_CSS;
-  loadBtn.textContent = 'Load all';
-  loadBtn.title = 'Loads every listing (scrolls / clicks "Show more" / follows pages)';
-  loadBtn.addEventListener('click', (e) => { e.preventDefault(); loadAll(); });
-
   const tierBtn = document.createElement('button');
-  tierBtn.id = 'ych-tiers-btn';
   tierBtn.style.cssText = BTN_CSS;
   const updateTierBtn = () => { tierBtn.textContent = 'Price tiers: ' + (tiersOn ? 'On' : 'Off'); };
   updateTierBtn();
-  tierBtn.addEventListener('click', (e) => {
-    e.preventDefault();
-    tiersOn = !tiersOn;
+  function setTiers(on) {
+    tiersOn = on;
     try { localStorage.setItem(TIERS_ON_KEY, tiersOn ? '1' : '0'); } catch (err) {}
-    document.documentElement.classList.toggle('ych-tiers-off', !tiersOn);
+    document.querySelectorAll('.ychart-tiers').forEach((b) => { b.style.display = tiersOn ? '' : 'none'; });
     updateTierBtn();
-    if (tiersOn) refreshTierObservers();
-  });
+    if (tiersOn) refreshTierObservers(); else scheduleEqualize();
+  }
+  tierBtn.addEventListener('click', (e) => { e.preventDefault(); setTiers(!tiersOn); });
 
   const sortBtn = document.createElement('button');
   sortBtn.style.cssText = BTN_CSS;
-  sortBtn.title = 'Sort by highest tier (or current price if higher), lowest first. Loads all listings and reads every tier list first.';
-  const updateSortBtn = () => { sortBtn.textContent = 'Sort by true cost: ' + (sortOn ? 'On' : 'Off'); };
+  sortBtn.title = 'Sort by highest tier (or current bid if higher), lowest first. Works on the listings currently loaded.';
+  function updateSortBtn() { sortBtn.textContent = 'Sort by true cost: ' + (mode === 'cost_asc' ? 'On' : 'Off'); }
   updateSortBtn();
-  sortBtn.addEventListener('click', async (e) => {
+  sortBtn.addEventListener('click', (e) => {
     e.preventDefault();
-    sortOn = !sortOn;
-    if (sortOn) statsCount('sort_true_cost');
-    try { localStorage.setItem(SORT_KEY, sortOn ? '1' : '0'); } catch (err) {}
-    updateSortBtn();
-    if (sortOn) {
-      if (!tiersOn) tierBtn.click(); // sorting needs tier data
-      await loadAll();               // ends by queueing every card for tier reading
-      applySort();
-    } else {
-      clearTimeout(sortTimer);
-      applySort();                   // back to the dropdown's order
-    }
+    setMode(mode === 'cost_asc' ? 'default' : 'cost_asc');
   });
+
+  const prefetchBtn = document.createElement('button');
+  prefetchBtn.style.cssText = BTN_CSS;
+  prefetchBtn.title = 'Slowly reads tiers for listings not cached yet (one request every ~1.5 s), only while this tab is visible. Loads the listings currently on the page; use Load all first to cover everything.';
+  updatePrefetchBtn(0);
+  prefetchBtn.addEventListener('click', (e) => { e.preventDefault(); setPrefetch(!prefetchOn); });
+
+  const loadBtn = document.createElement('button');
+  loadBtn.style.cssText = BTN_CSS;
+  loadBtn.textContent = 'Load all';
+  loadBtn.title = 'Keeps scrolling / clicking "Show more" / following next pages until every listing is loaded';
+  loadBtn.addEventListener('click', (e) => { e.preventDefault(); loadAll(); });
 
   const clearBtn = document.createElement('button');
   clearBtn.style.cssText = BTN_CSS;
@@ -1455,92 +1436,120 @@
     tierCache = {};
     try { localStorage.removeItem(TIERS_CACHE_KEY); } catch (err) {}
     tierQueue.length = 0;
-    document.querySelectorAll('.ych-tiers').forEach((b) => { revertTall(b); b.remove(); });
-    getCards().forEach((c) => {
-      delete c.dataset.ychTierDone; delete c.dataset.ychTierQ; delete c.dataset.ychTierObs; delete c._ychCost;
-    });
+    document.querySelectorAll('.ychart-tiers').forEach((b) => b.remove());
+    invalidateCards();
+    getCards().forEach((c) => { delete c.dataset.ychartDone; delete c.dataset.ychartQ; delete c.dataset.ychartObs; delete c._ychartCost; delete c._ychartAuc; });
     showToast('Tier cache cleared, reloading tiers…', false);
     hideToast(2000);
     refreshTierObservers();
   });
 
-  const ALL_BTNS = [loadBtn, tierBtn, sortBtn, clearBtn];
-  let fallbackBar = null;
-
-  function ensureOptions() {
-    const sel = findSortSelect();
-    if (!sel) return false;
-    if (!sel.querySelector('option[value="' + VAL_ASC + '"]')) {
-      sel.add(new Option('Price: low to high', VAL_ASC));
-      sel.add(new Option('Price: high to low', VAL_DESC));
-      if (mode === 'asc') sel.value = VAL_ASC;
-      if (mode === 'desc') sel.value = VAL_DESC;
-    }
-    if (fallbackBar) { fallbackBar.remove(); fallbackBar = null; ALL_BTNS.forEach((b) => { b.style.color = ''; }); }
-    // Only (re)insert when our buttons aren't next to the dropdown's container yet
-    if (ALL_BTNS.some((b) => b.parentElement !== sel.parentElement)) {
-      let prev = sel;
-      ALL_BTNS.forEach((b) => { prev.insertAdjacentElement('afterend', b); prev = b; });
-    }
-    return true;
+  function findSortSelect() {
+    return Array.from(document.querySelectorAll('select')).find((s) =>
+      Array.from(s.options).some((o) => /ending soon|newly listed|price \(lowest\)/i.test(o.textContent))
+    );
   }
 
+  // Remember what the site's own sort was, so turning our sort off can put it back in the dropdown.
+  let lastSiteValue = null;
+  function syncSelect() {
+    const sel = findSortSelect();
+    if (!sel || !sel.querySelector('option[value="' + VAL_PRICE_ASC + '"]')) return;
+    if (MODE_TO_VALUE[mode]) sel.value = MODE_TO_VALUE[mode];
+    else if (lastSiteValue !== null && VALUE_TO_MODE[sel.value]) sel.value = lastSiteValue;
+  }
+
+  function ensureOptions(sel) {
+    if (sel.querySelector('option[value="' + VAL_PRICE_ASC + '"]')) return;
+    if (!VALUE_TO_MODE[sel.value]) lastSiteValue = sel.value;
+    sel.add(new Option('Price: low to high', VAL_PRICE_ASC));
+    sel.add(new Option('Price: high to low', VAL_PRICE_DESC));
+    sel.add(new Option('True cost: low to high', VAL_COST_ASC));
+    if (MODE_TO_VALUE[mode]) sel.value = MODE_TO_VALUE[mode];
+  }
+
+  // Capture phase, so the site never sees our custom options (it would try to reload the list).
   function onSelectEvent(e) {
     const t = e.target;
     if (!(t instanceof HTMLSelectElement)) return;
-    if (!t.querySelector('option[value="' + VAL_ASC + '"]')) return;
-    if (t.value === VAL_ASC || t.value === VAL_DESC) {
+    if (!t.querySelector('option[value="' + VAL_PRICE_ASC + '"]')) return;
+    const m = VALUE_TO_MODE[t.value];
+    if (m) {
       e.stopImmediatePropagation();
       e.stopPropagation();
-      if (e.type === 'change') setMode(t.value === VAL_ASC ? 'asc' : 'desc');
-    } else if (e.type === 'change' && mode !== 'default') {
-      setMode('default');
+      if (e.type === 'change') setMode(m);
+    } else if (e.type === 'change') {
+      lastSiteValue = t.value;
+      if (mode !== 'default') setMode('default');
     }
   }
   document.addEventListener('change', onSelectEvent, true);
   document.addEventListener('input', onSelectEvent, true);
 
-  function buildFallbackBar() {
-    if (fallbackBar || document.getElementById('ych-price-bar')) return;
-    const box = document.createElement('div');
-    box.id = 'ych-price-bar';
-    box.style.cssText = 'position:fixed;right:16px;bottom:70px;z-index:999999;display:flex;flex-wrap:wrap;gap:6px;max-width:92vw;padding:8px;border-radius:10px;background:rgba(30,30,30,.92);color:#fff;font:13px system-ui,sans-serif;align-items:center';
-    box.appendChild(Object.assign(document.createElement('span'), { textContent: 'Sort:' }));
-    [['default', 'Default'], ['asc', 'Price ↑'], ['desc', 'Price ↓']].forEach(([k, t]) => {
-      const b = document.createElement('button');
-      b.textContent = t;
-      b.style.cssText = 'cursor:pointer;border:0;border-radius:6px;padding:6px 10px;background:#444;color:#fff;font:inherit';
-      b.onclick = () => setMode(k);
-      box.appendChild(b);
-    });
-    ALL_BTNS.forEach((b) => { b.style.color = '#fff'; box.appendChild(b); });
-    document.body.appendChild(box);
-    fallbackBar = box;
+  let fallbackBar = null;
+  function ensureButtons() {
+    const sel = findSortSelect();
+    if (sel) {
+      ensureOptions(sel);
+      if (fallbackBar) { fallbackBar.remove(); fallbackBar = null; }
+      // Only (re)insert when our buttons aren't next to the dropdown's container yet;
+      // never fight other scripts over exact ordering.
+      if ([loadBtn, tierBtn, clearBtn, sortBtn, prefetchBtn].some((b) => b.parentElement !== sel.parentElement)) {
+        sel.insertAdjacentElement('afterend', loadBtn);
+        loadBtn.insertAdjacentElement('afterend', tierBtn);
+        tierBtn.insertAdjacentElement('afterend', clearBtn);
+        clearBtn.insertAdjacentElement('afterend', sortBtn);
+        sortBtn.insertAdjacentElement('afterend', prefetchBtn);
+      }
+      return;
+    }
+    if (!fallbackBar && getCards().length) {
+      fallbackBar = document.createElement('div');
+      fallbackBar.style.cssText = 'position:fixed;right:16px;bottom:70px;z-index:999999;display:flex;flex-wrap:wrap;gap:6px;padding:8px;border-radius:10px;background:rgba(30,30,30,.92);color:#fff;font:13px system-ui,sans-serif;align-items:center;max-width:92vw';
+      fallbackBar.appendChild(Object.assign(document.createElement('span'), { textContent: 'Sort:' }));
+      [['default', 'Default'], ['price_asc', 'Price ↑'], ['price_desc', 'Price ↓']].forEach(([k, t]) => {
+        const b = document.createElement('button');
+        b.textContent = t;
+        b.style.cssText = 'cursor:pointer;border:0;border-radius:6px;padding:6px 10px;background:#444;color:#fff;font:inherit';
+        b.onclick = () => setMode(k);
+        fallbackBar.appendChild(b);
+      });
+      fallbackBar.append(loadBtn, tierBtn, sortBtn, clearBtn, prefetchBtn);
+      loadBtn.style.color = tierBtn.style.color = sortBtn.style.color = clearBtn.style.color = prefetchBtn.style.color = '#fff';
+      document.body.appendChild(fallbackBar);
+    }
   }
 
   // ================= Wiring =================
+  // Ignores the script's own DOM edits (tier boxes, buttons, toast, popup) so they don't trigger rescans.
   let scanTimer = null;
-  const observer = new MutationObserver(() => {
-    if (applying || loading) return;
-    ensureOptions();
+  const isOurs = (n) => n.nodeType !== 1 ||
+    n.classList.contains('ychart-tiers') ||
+    n === toast || n === pop ||
+    [loadBtn, tierBtn, clearBtn, sortBtn, prefetchBtn].includes(n) ||
+    (fallbackBar && n === fallbackBar);
+  const observer = new MutationObserver((recs) => {
+    if (loading) return;
+    const relevant = recs.some((r) =>
+      Array.from(r.addedNodes).some((n) => !isOurs(n)) || Array.from(r.removedNodes).some((n) => !isOurs(n)));
+    if (!relevant) return;
+    invalidateCards();
     clearTimeout(scanTimer);
-    scanTimer = setTimeout(observeTierCards, 300);
+    scanTimer = setTimeout(() => { ensureButtons(); observeTierCards(); scheduleEqualize(); }, 300);
   });
-
-  ensureOptions();
-  getCards();
   observer.observe(document.body, { childList: true, subtree: true });
+  ensureButtons();
   observeTierCards();
+  scheduleEqualize();
 
+  // Reopening the page with a sort remembered: apply it to what's on the page (no auto-loading).
   async function autoRestore() {
-    if (mode === 'default' && !sortOn) return;
-    for (let i = 0; i < 10 && !findSortSelect(); i++) await sleep(300);
-    if (!findSortSelect()) return;
-    await loadAll();
-    applySort();
-    window.scrollTo(0, 0);
+    if (mode === 'default' || /^\/auction\//.test(location.pathname)) return;
+    for (let i = 0; i < 10 && !getCards().length; i++) await sleep(300);
+    if (!getCards().length) return;
+    if (mode === 'cost_asc' && !tiersOn) setTiers(true);
+    refreshTierObservers();
   }
   autoRestore();
-
-  setTimeout(() => { if (!findSortSelect() && isListingUrl()) buildFallbackBar(); }, 3000);
+  if (prefetchOn) setTimeout(prefetchTick, 4000);
 })();
