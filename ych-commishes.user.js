@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YCH.Commishes Price Sorter + Tier Chips
 // @namespace    https://ych.commishes.com/
-// @version      5.27
+// @version      5.28
 // @description  Price sort (loads ALL listings first), a "Sort by true cost" toggle, and price-tier chips (grouped by section, with a true-cost chip) inside each card
 // @match        https://ych.commishes.com/*
 // @grant        GM_getValue
@@ -721,6 +721,26 @@
   // Lines with a bare number and no currency sign: "20+: Sketch Colored", "• 35: Flat color".
   // Only trusted when at least two lines look like that, so a lone "Slot 2: ..." or a time isn't mistaken for a price.
   const BARE_RE = /^[^\p{L}\p{N}$€£]*?(\d{1,4}(?:\.\d{1,2})?)\s*(?:(\+)\s*[:：=\-–—]?|[:：=])\s*(?=[^\d\s])(.+)$/u;
+  // "250 shading" / "200 flat": a bare number, then words, no "$", colon or "+".
+  // Only trusted when at least two lines look like that AND the words name an art tier (shading, flat, sketch...),
+  // so "2 characters" or "1 slot left" never turn into prices.
+  const NUM_FIRST_RE = /^[^\p{L}\p{N}$€£]*?(\d{1,4}(?:\.\d{1,2})?)\s*(?:usd|eur|\$|€|£)?\s+(\p{L}[^$€£]{0,50})$/iu;
+  const TIER_WORD_RE = /\b(?:sketch(?:ed|y)?|flats?|flat\s?colou?r|shad(?:e|ed|ing)|render(?:ed)?|colou?r(?:ed)?|line\s?art|lines|full\s?(?:body|render|colou?r)?|half\s?(?:body)?|bust|headshot|icon|chibi|ref(?:erence)?|sheet|simple|detailed|clean|cel|painted|animat(?:ed|ion)|gif|emotes?|sticker|portrait|pin\s?-?up|doodle|basic|standard|premium|deluxe|sfw|nsfw|nude|clothed|background|bg|base)\b/i;
+  // The same the other way round: "Headshot 15" / "Bust 25" / "Full body - 45"
+  const NUM_LAST_RE = /^[^\p{L}\p{N}$€£]*(\p{L}[^$€£\d]{0,50}?)\s*[-–—:=]?\s*(\d{1,4}(?:\.\d{1,2})?)\s*(?:usd|eur)?\s*(\+)?$/iu;
+  function numFirstLines(lines) {
+    const read = (l) => {
+      if (hasAmount(l)) return null;
+      let m = l.match(NUM_FIRST_RE);
+      if (m && parseFloat(m[1]) > 0 && TIER_WORD_RE.test(m[2])) return '$' + m[1] + ' ' + m[2].trim();
+      m = l.match(NUM_LAST_RE);
+      if (m && parseFloat(m[2]) > 0 && TIER_WORD_RE.test(m[1])) return m[1].replace(/[\s\-–—:=]+$/, '').trim() + ': $' + m[2] + (m[3] || '');
+      return null;
+    };
+    if (lines.filter((l) => read(l)).length < 2) return lines;
+    return lines.map((l) => read(l) || l);
+  }
+
   function bareGoalLines(lines) {
     const hits = lines.filter((l) => BARE_RE.test(l)).length;
     if (hits < 2) return lines;
@@ -806,7 +826,7 @@
     // Splits at commas and at full stops followed by a space (so "$26.50" stays whole).
     let lines = text.split(/\n|\s{2,}|[|•;]/).map((l) => l.trim()).filter(Boolean)
       .flatMap((l) => SKIP_LINE_RE.test(l) ? l.split(/,\s*|\.\s+/).map((p) => p.trim()).map(beforeSkip).filter(Boolean) : [l]);
-    lines = joinLonePrices(bareGoalLines(mergeKeywordLines(keywordBareLines(lines))));
+    lines = joinLonePrices(numFirstLines(bareGoalLines(mergeKeywordLines(keywordBareLines(lines)))));
 
     // Title lines with no colon: a price-less line followed by a "— item $5" style line.
     // Only trusted when it happens at least twice, so a lone listing title isn't mistaken for one.
@@ -952,7 +972,7 @@
 
   // Each entry keeps the listing's description text (d), so when the tier reader gets smarter (PARSER_VERSION goes up)
   // saved listings are simply re-read from that text, with no request to the site and no cache reset.
-  const PARSER_VERSION = 8;
+  const PARSER_VERSION = 9; // up one: saved descriptions are re-read with the new rules
   const DESC_KEEP = 3000; // characters of description kept per listing
   function cachedTiers(id) {
     const v = tierCache[id];
