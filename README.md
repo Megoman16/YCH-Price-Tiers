@@ -61,3 +61,6 @@ It only reads pages linked from the submissions you're browsing, and it never po
 Prices are written in a lot of different ways, so some listings won't be read right. [Open an issue](https://github.com/Megoman16/YCH-Price-Tiers/issues) with a link to the listing (or its description text) and what it should have shown.
 
 For the Discord copier, include the submission link and what got copied.
+
+|---|---|---|
+| [Facebook Marketplace](https://www.facebook.com/marketplace/) | FB Marketplace Price Helper | [**Install**](https://raw.githubusercontent.com/Megoman16/YCH-Price-Tiers/main/fb-marketplace-prices.user.js) |
