@@ -62,5 +62,8 @@ Prices are written in a lot of different ways, so some listings won't be read ri
 
 For the Discord copier, include the submission link and what got copied.
 
+## FB Marketplace Price Helper
+ 
+| Site | Script | Install |
 |---|---|---|
 | [Facebook Marketplace](https://www.facebook.com/marketplace/) | FB Marketplace Price Helper | [**Install**](https://raw.githubusercontent.com/Megoman16/YCH-Price-Tiers/main/fb-marketplace-prices.user.js) |
