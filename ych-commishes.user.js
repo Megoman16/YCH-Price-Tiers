@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         YCH.Commishes Price Sorter + Tier Chips
 // @namespace    https://ych.commishes.com/
-// @version      5.29
-// @description  Price sort (loads ALL listings first), a "Sort by true cost" toggle, and price-tier chips (grouped by section, with a true-cost chip) inside each card
+// @version      5.30
+// @description  Price sort (loads ALL listings first), a "Sort by true cost" toggle, price-tier chips (grouped by section, with a true-cost chip) inside each card, animated GIF previews on the cards and a bigger hover
 // @match        https://ych.commishes.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -603,13 +603,14 @@
   // A card already on the page, without "Sponsor" / "%" badges, to copy
   function pickTemplate() {
     const cards = getCards().filter((c) => c.querySelector('a[href*="/auction/show/"] > img'));
-    return cards.find((c) => { const a = c.querySelector('a[href*="/auction/show/"]'); return a && a.firstElementChild && a.firstElementChild.tagName === 'IMG'; }) || cards[0] || null;
+    return cards.find((c) => { const a = c.querySelector('a[href*="/auction/show/"]'); const first = a && [...a.children].find((e) => !e.classList.contains('ych-anim') && !e.classList.contains('ych-gif-tag')); return first && first.tagName === 'IMG'; }) || cards[0] || null;
   }
   const RATING = [['s', 'Safe'], ['q', 'Questionable'], ['e', 'Explicit']];
   function buildCard(tpl, it) {
     const card = tpl.cloneNode(true);
     delete card.dataset.ychOrig; delete card.dataset.ychTierDone; delete card.dataset.ychTierQ; delete card.dataset.ychTierObs;
-    card.querySelectorAll('.ych-tiers').forEach((e) => e.remove());
+    card.querySelectorAll('.ych-tiers, .ych-anim, .ych-gif-tag').forEach((e) => e.remove());
+    delete card.dataset.ychAnim;
     ['user', 'userid', 'subtitle', 'startbid', 'ends', 'endsrel', 'started', 'adult', 'heat', 'thumb'].forEach((k) => card.removeAttribute(k));
     const a = card.querySelector('a[href*="/auction/show/"]');
     a.setAttribute('href', it.url);
@@ -707,6 +708,7 @@
       showToast(cancelled ? 'Stopped at ' + n + ' listings' : 'Loaded ' + n + ' listings', false);
       hideToast(2500);
       refreshTierObservers();
+      scanAnim();
     }
   }
 
@@ -1518,6 +1520,145 @@
     observeTierCards();
   }
 
+
+  // ================= Animated previews (GIFs) and a bigger hover =================
+  // ych.commishes turns uploaded GIFs into short MP4 clips, and the card thumbnails are still pictures. For each card near
+  // the screen, ask once what its full image is (a HEAD request, remembered for a month), and when it's animated, lay the
+  // looping, muted clip over the still. Clips only play while they're on screen.
+  const ANIM_ON_KEY = 'ych_anim_on';
+  const ANIM_CACHE_KEY = 'ych_anim_cache_v1';
+  const ANIM_CONCURRENCY = 3;       // checks at a time
+  const ANIM_CACHE_MAX = 4000;
+  const ANIM_CACHE_DAYS = 30;
+  const HOVER_SCALE = 1.25;         // how much a card grows when hovered (the site's own is 1.1)
+  let animOn = true;
+  try { animOn = (localStorage.getItem(ANIM_ON_KEY) || '1') === '1'; } catch (e) {}
+  let animCache = {};
+  try { animCache = JSON.parse(localStorage.getItem(ANIM_CACHE_KEY) || '{}') || {}; } catch (e) { animCache = {}; }
+  let animSaveTimer = 0;
+  function saveAnimCache() {
+    clearTimeout(animSaveTimer);
+    animSaveTimer = setTimeout(() => {
+      const cut = Date.now() - ANIM_CACHE_DAYS * 864e5;
+      Object.keys(animCache).forEach((k) => { if (!animCache[k] || animCache[k].t < cut) delete animCache[k]; });
+      const left = Object.keys(animCache);
+      if (left.length > ANIM_CACHE_MAX) left.sort((a, b) => animCache[a].t - animCache[b].t).slice(0, left.length - ANIM_CACHE_MAX).forEach((k) => delete animCache[k]);
+      try { localStorage.setItem(ANIM_CACHE_KEY, JSON.stringify(animCache)); } catch (e) {}
+    }, 2000);
+  }
+  const animStyle = document.createElement('style');
+  animStyle.textContent =
+    '.ych-anim{position:absolute;object-fit:cover;object-position:center;pointer-events:none;display:block;margin:0}' +
+    '.ych-gif-tag{position:absolute;pointer-events:none;font:700 10px/14px system-ui,sans-serif;letter-spacing:.05em;color:#fff;background:rgba(0,0,0,.62);border-radius:4px;padding:1px 5px}' +
+    '.ych-gif-tag::after{content:"GIF"}' +
+    '.ych-anim-off .ych-anim,.ych-anim-off .ych-gif-tag{display:none!important}' +
+    // category pages: the site's cards already grow to 110% on hover; grow them more
+    '@media (min-width:768px){a[href*="/auction/show/"].md\\:hover\\:scale-110:hover{--tw-scale-x:' + HOVER_SCALE + ';--tw-scale-y:' + HOVER_SCALE + ';z-index:30}}' +
+    // front page cards: the same
+    'a.auction-card{transition:transform .2s ease-in-out,box-shadow .2s ease-in-out}' +
+    '@media (min-width:961px){a.auction-card:hover{transform:scale(' + HOVER_SCALE + ');z-index:30;box-shadow:0 12px 30px rgba(0,0,0,.35)}}';
+  document.head.appendChild(animStyle);
+  document.documentElement.classList.toggle('ych-anim-off', !animOn);
+
+  // the card's still thumbnail ("/image/thumb/6540618/") and the address of its full image ("/image/resize/6540618/")
+  const thumbOf = (card) => [...card.querySelectorAll('img')].find((im) => /\/image\/thumb\/\d+/.test(im.getAttribute('src') || '') && !im.classList.contains('ych-anim'));
+  const thumbId = (im) => ((im && im.getAttribute('src') || '').match(/\/image\/thumb\/(\d+)/) || [])[1];
+  const resizeUrl = (im, id) => { const q = (im.getAttribute('src') || '').split('?')[1]; return '/image/resize/' + id + '/' + (q ? '?' + q : ''); };
+  const animQueue = [];
+  let animRunning = 0;
+  const animIO = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
+    entries.forEach((en) => { if (en.isIntersecting) { animIO.unobserve(en.target); animQueue.push(en.target); pumpAnim(); } });
+  }, { rootMargin: '600px 0px' }) : null;
+  const playIO = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
+    entries.forEach((en) => { const v = en.target; if (en.isIntersecting && animOn) { const p = v.play(); if (p && p.catch) p.catch(() => {}); } else v.pause(); });
+  }, { rootMargin: '100px 0px' }) : null;
+  const animRO = 'ResizeObserver' in window ? new ResizeObserver((entries) => entries.forEach((en) => placeAnim(en.target))) : null;
+  function scanAnim() {
+    if (!animOn || !animIO) return;
+    getCards().forEach((c) => {
+      const im = thumbOf(c), id = thumbId(im);
+      if (!id) return;
+      if (c.dataset.ychAnim === id) return;               // already looked at (a card re-used for another listing gets a new id)
+      c.dataset.ychAnim = id;
+      if (animCache[id] && animCache[id].k === 's') return;  // known still picture
+      animIO.observe(c);                                     // known clips are also only added once they're near the screen
+    });
+  }
+  function pumpAnim() {
+    while (animRunning < ANIM_CONCURRENCY && animQueue.length) {
+      const c = animQueue.shift();
+      const im = thumbOf(c), id = thumbId(im);
+      if (!id || !c.isConnected || animCache[id]) { if (id && animCache[id] && animCache[id].k !== 's') addAnim(c, im, id, animCache[id].k); continue; }
+      animRunning++;
+      const url = resizeUrl(im, id);
+      fetch(url, { method: 'HEAD', credentials: 'same-origin' })
+        .then((r) => { const ct = (r.headers.get('content-type') || '').toLowerCase(); return r.ok ? (/^video\//.test(ct) ? 'v' : /gif/.test(ct) ? 'g' : 's') : null; })
+        .catch(() => probeVideo(url)) // some images are sent on to another server, which the check can't follow; a video player can
+        .then((k) => {
+          animRunning--;
+          if (k) {
+            animCache[id] = { k: k, t: Date.now() };
+            saveAnimCache();
+            if (k !== 's' && animOn && c.isConnected) addAnim(c, thumbOf(c) || im, id, k);
+          }
+          pumpAnim();
+        });
+    }
+  }
+  // Plays the address in a hidden, muted video player: 'v' if it's a clip, 's' if the player can't (a picture), null if unsure
+  function probeVideo(url) {
+    return new Promise((resolve) => {
+      const v = document.createElement('video');
+      v.muted = true; v.preload = 'metadata';
+      let done = false;
+      const end = (k) => { if (done) return; done = true; clearTimeout(t); v.removeAttribute('src'); v.load(); resolve(k); };
+      const t = setTimeout(() => end(null), 12000);
+      v.addEventListener('loadedmetadata', () => end(v.videoWidth > 0 ? 'v' : 's'));
+      v.addEventListener('error', () => end(v.error && v.error.code === 4 ? 's' : null));
+      v.src = url;
+    });
+  }
+  // the clip sits exactly over the still (same box and rounded corners), so the card's layout doesn't change
+  function placeAnim(im) {
+    const el = im._ychAnim;
+    if (!el || !el.isConnected) return;
+    el.style.left = im.offsetLeft + 'px';
+    el.style.top = im.offsetTop + 'px';
+    el.style.width = im.offsetWidth + 'px';
+    el.style.height = im.offsetHeight + 'px';
+    el.style.borderRadius = getComputedStyle(im).borderRadius;
+    const tag = el._ychTag, sale = im.parentElement && im.parentElement.querySelector('.sale');
+    if (tag) { tag.style.left = (im.offsetLeft + 6) + 'px'; tag.style.top = (im.offsetTop + (sale ? 24 : 6)) + 'px'; }
+  }
+  function addAnim(c, im, id, k) {
+    if (!im || (im._ychAnim && im._ychAnim.isConnected)) return;
+    const a = im.parentElement;
+    if (!a) return;
+    if (getComputedStyle(a).position === 'static') a.style.position = 'relative';
+    let el;
+    if (k === 'g') { el = document.createElement('img'); el.alt = ''; }
+    else {
+      el = document.createElement('video');
+      el.muted = true; el.loop = true; el.autoplay = true; el.playsInline = true; el.preload = 'auto';
+      el.setAttribute('muted', ''); el.setAttribute('playsinline', '');
+    }
+    el.className = 'ych-anim';
+    el.style.backgroundColor = im.style.backgroundColor || '';
+    el.addEventListener('error', () => { el.remove(); if (el._ychTag) el._ychTag.remove(); im._ychAnim = null; });
+    el.src = resizeUrl(im, id);
+    const tag = document.createElement('span');
+    tag.className = 'ych-gif-tag';
+    tag.title = 'Animated';
+    // first in the card, so the site's own badges ("%", "Promoted") and the front page's title strip stay on top of it
+    a.prepend(el);
+    el.after(tag);
+    el._ychTag = tag;
+    im._ychAnim = el;
+    placeAnim(im);
+    if (animRO) animRO.observe(im);
+    if (k !== 'g' && playIO) playIO.observe(el);
+  }
+
   // ================= Buttons + dropdown =================
   const BTN_CSS = 'margin-left:8px;padding:4px 8px;border-radius:6px;border:1px solid rgba(128,128,128,.5);background:transparent;color:inherit;font:inherit;font-size:13px;cursor:pointer';
 
@@ -1582,7 +1723,22 @@
     refreshTierObservers();
   });
 
-  const ALL_BTNS = [loadBtn, tierBtn, sortBtn, clearBtn];
+  const gifBtn = document.createElement('button');
+  gifBtn.style.cssText = BTN_CSS;
+  gifBtn.title = 'Animated listings (the site turns GIFs into short videos): play them on the cards instead of the still picture';
+  const updateGifBtn = () => { gifBtn.textContent = 'GIFs: ' + (animOn ? 'On' : 'Off'); };
+  updateGifBtn();
+  gifBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    animOn = !animOn;
+    try { localStorage.setItem(ANIM_ON_KEY, animOn ? '1' : '0'); } catch (err) {}
+    document.documentElement.classList.toggle('ych-anim-off', !animOn);
+    document.querySelectorAll('video.ych-anim').forEach((v) => { if (!animOn) v.pause(); });
+    updateGifBtn();
+    if (animOn) scanAnim();
+  });
+
+  const ALL_BTNS = [loadBtn, tierBtn, sortBtn, gifBtn, clearBtn];
   let fallbackBar = null;
 
   function ensureOptions() {
@@ -1643,13 +1799,14 @@
     ensureOptions();
     dedupeCards();
     clearTimeout(scanTimer);
-    scanTimer = setTimeout(observeTierCards, 300);
+    scanTimer = setTimeout(() => { observeTierCards(); scanAnim(); }, 300);
   });
 
   ensureOptions();
   getCards();
   observer.observe(document.body, { childList: true, subtree: true });
   observeTierCards();
+  scanAnim();
 
   async function autoRestore() {
     if (mode === 'default' && !sortOn) return;
