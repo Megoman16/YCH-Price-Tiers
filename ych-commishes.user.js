@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         YCH.Commishes Price Sorter + Tier Chips
 // @namespace    https://ych.commishes.com/
-// @version      5.30
-// @description  Price sort (loads ALL listings first), a "Sort by true cost" toggle, price-tier chips (grouped by section, with a true-cost chip) inside each card, animated GIF previews on the cards and a bigger hover
+// @version      5.31
+// @description  Price sort (loads ALL listings first), a "Sort by true cost" toggle, price-tier chips (grouped by section, with a true-cost chip) inside each card, animated GIF previews on the cards, an "Only GIFs" filter and a bigger hover
 // @match        https://ych.commishes.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -71,7 +71,7 @@
   setInterval(() => { if (document.visibilityState === 'visible' && document.hasFocus()) statsCount('minutes_active'); }, 60000);
 
   // Clicks on the script's own buttons and chips, and on listings
-  const STATS_BTN_RE = /^(Load all|Price tiers|Sort by true cost|Clear cache)/;
+  const STATS_BTN_RE = /^(Load all|Price tiers|Sort by true cost|Clear cache|GIFs|Only GIFs)/;
   const STATS_CLICK = (t) => {
     const btn = t.closest('button');
     if (btn && STATS_BTN_RE.test((btn.textContent || '').trim())) { statsCount('btn_' + statsSlug(btn.textContent)); return; }
@@ -610,7 +610,7 @@
     const card = tpl.cloneNode(true);
     delete card.dataset.ychOrig; delete card.dataset.ychTierDone; delete card.dataset.ychTierQ; delete card.dataset.ychTierObs;
     card.querySelectorAll('.ych-tiers, .ych-anim, .ych-gif-tag').forEach((e) => e.remove());
-    delete card.dataset.ychAnim;
+    delete card.dataset.ychAnim; delete card.dataset.ychGif;
     ['user', 'userid', 'subtitle', 'startbid', 'ends', 'endsrel', 'started', 'adult', 'heat', 'thumb'].forEach((k) => card.removeAttribute(k));
     const a = card.querySelector('a[href*="/auction/show/"]');
     a.setAttribute('href', it.url);
@@ -693,6 +693,7 @@
     });
   }
 
+  let allLoaded = false;
   async function loadAll() {
     if (loading) return;
     loading = true;
@@ -706,6 +707,7 @@
       loading = false;
       const n = getCards().length;
       showToast(cancelled ? 'Stopped at ' + n + ' listings' : 'Loaded ' + n + ' listings', false);
+      if (!cancelled) allLoaded = true;
       hideToast(2500);
       refreshTierObservers();
       scanAnim();
@@ -1353,6 +1355,7 @@
 
   function renderTiers(card, entry) {
     applying = true; // our own DOM edit, not something to react to
+    try { markGif(card); } catch (e) {}
     try {
       card.querySelectorAll('.ych-tiers').forEach((e) => e.remove());
       const tiers = ((entry && entry.tiers) || []).slice(0, MAX_CHIPS);
@@ -1443,6 +1446,7 @@
       if (!left) { hideToast(2000); clearTimeout(sortTimer); applySort(); }
     }
     if (!tierQueue.includes(card)) card.dataset.ychTierDone = '1';
+    try { if (gifOnly) markGif(card); } catch (e) {}
   }
 
   function pumpTiers() {
@@ -1521,18 +1525,21 @@
   }
 
 
-  // ================= Animated previews (GIFs) and a bigger hover =================
+  // ================= Animated previews (GIFs), "Only GIFs" and a bigger hover =================
   // ych.commishes turns uploaded GIFs into short MP4 clips, and the card thumbnails are still pictures. For each card near
   // the screen, ask once what its full image is (a HEAD request, remembered for a month), and when it's animated, lay the
   // looping, muted clip over the still. Clips only play while they're on screen.
   const ANIM_ON_KEY = 'ych_anim_on';
   const ANIM_CACHE_KEY = 'ych_anim_cache_v1';
-  const ANIM_CONCURRENCY = 3;       // checks at a time
+  const GIF_ONLY_KEY = 'ych_gif_only';
+  const ANIM_CONCURRENCY = 4;       // picture checks at a time
   const ANIM_CACHE_MAX = 4000;
   const ANIM_CACHE_DAYS = 30;
   const HOVER_SCALE = 1.25;         // how much a card grows when hovered (the site's own is 1.1)
   let animOn = true;
   try { animOn = (localStorage.getItem(ANIM_ON_KEY) || '1') === '1'; } catch (e) {}
+  let gifOnly = false;
+  try { gifOnly = localStorage.getItem(GIF_ONLY_KEY) === '1'; } catch (e) {}
   let animCache = {};
   try { animCache = JSON.parse(localStorage.getItem(ANIM_CACHE_KEY) || '{}') || {}; } catch (e) { animCache = {}; }
   let animSaveTimer = 0;
@@ -1549,9 +1556,15 @@
   const animStyle = document.createElement('style');
   animStyle.textContent =
     '.ych-anim{position:absolute;object-fit:cover;object-position:center;pointer-events:none;display:block;margin:0}' +
-    '.ych-gif-tag{position:absolute;pointer-events:none;font:700 10px/14px system-ui,sans-serif;letter-spacing:.05em;color:#fff;background:rgba(0,0,0,.62);border-radius:4px;padding:1px 5px}' +
+    '.ych-gif-tag{position:absolute;left:6px;top:6px;pointer-events:none;font:700 10px/14px system-ui,sans-serif;letter-spacing:.05em;color:#fff;background:rgba(0,0,0,.62);border-radius:4px;padding:1px 5px}' +
     '.ych-gif-tag::after{content:"GIF"}' +
+    '.ych-gif-tag.ych-said{background:rgba(88,40,160,.78)}' +
+    '.ych-gif-tag.ych-said::after{content:"ANIMATED"}' +
     '.ych-anim-off .ych-anim,.ych-anim-off .ych-gif-tag{display:none!important}' +
+    // "Only GIFs": hide every card that isn't (yet) known to be animated
+    'html.ych-gifonly [data-ych-gif="n"],html.ych-gifonly [data-ych-gif="?"]{display:none!important}' +
+    'html.ych-gifonly a.auction-card:not([data-ych-gif="y"]){display:none!important}' +
+    'html.ych-gifonly .component-root:has(> a[href*="/auction/show/"]):not([data-ych-gif="y"]){display:none!important}' +
     // category pages: the site's cards already grow to 110% on hover; grow them more
     '@media (min-width:768px){a[href*="/auction/show/"].md\\:hover\\:scale-110:hover{--tw-scale-x:' + HOVER_SCALE + ';--tw-scale-y:' + HOVER_SCALE + ';z-index:30}}' +
     // front page cards: the same
@@ -1559,51 +1572,35 @@
     '@media (min-width:961px){a.auction-card:hover{transform:scale(' + HOVER_SCALE + ');z-index:30;box-shadow:0 12px 30px rgba(0,0,0,.35)}}';
   document.head.appendChild(animStyle);
   document.documentElement.classList.toggle('ych-anim-off', !animOn);
+  document.documentElement.classList.toggle('ych-gifonly', gifOnly && isListingUrl());
 
   // the card's still thumbnail ("/image/thumb/6540618/") and the address of its full image ("/image/resize/6540618/")
   const thumbOf = (card) => [...card.querySelectorAll('img')].find((im) => /\/image\/thumb\/\d+/.test(im.getAttribute('src') || '') && !im.classList.contains('ych-anim'));
   const thumbId = (im) => ((im && im.getAttribute('src') || '').match(/\/image\/thumb\/(\d+)/) || [])[1];
   const resizeUrl = (im, id) => { const q = (im.getAttribute('src') || '').split('?')[1]; return '/image/resize/' + id + '/' + (q ? '?' + q : ''); };
-  const animQueue = [];
-  let animRunning = 0;
-  const animIO = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
-    entries.forEach((en) => { if (en.isIntersecting) { animIO.unobserve(en.target); animQueue.push(en.target); pumpAnim(); } });
-  }, { rootMargin: '600px 0px' }) : null;
-  const playIO = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
-    entries.forEach((en) => { const v = en.target; if (en.isIntersecting && animOn) { const p = v.play(); if (p && p.catch) p.catch(() => {}); } else v.pause(); });
-  }, { rootMargin: '100px 0px' }) : null;
-  const animRO = 'ResizeObserver' in window ? new ResizeObserver((entries) => entries.forEach((en) => placeAnim(en.target))) : null;
-  function scanAnim() {
-    if (!animOn || !animIO) return;
-    getCards().forEach((c) => {
-      const im = thumbOf(c), id = thumbId(im);
-      if (!id) return;
-      if (c.dataset.ychAnim === id) return;               // already looked at (a card re-used for another listing gets a new id)
-      c.dataset.ychAnim = id;
-      if (animCache[id] && animCache[id].k === 's') return;  // known still picture
-      animIO.observe(c);                                     // known clips are also only added once they're near the screen
-    });
-  }
-  function pumpAnim() {
-    while (animRunning < ANIM_CONCURRENCY && animQueue.length) {
-      const c = animQueue.shift();
-      const im = thumbOf(c), id = thumbId(im);
-      if (!id || !c.isConnected || animCache[id]) { if (id && animCache[id] && animCache[id].k !== 's') addAnim(c, im, id, animCache[id].k); continue; }
-      animRunning++;
-      const url = resizeUrl(im, id);
-      fetch(url, { method: 'HEAD', credentials: 'same-origin' })
+
+  // What a listing's full image is: 'v' a clip, 'g' a GIF, 's' a still picture, null when it couldn't be told.
+  // At most ANIM_CONCURRENCY checks run at once; asking twice for the same listing shares one check.
+  const kindAsked = {};
+  let kindSlots = ANIM_CONCURRENCY;
+  const kindWaiting = [];
+  function kindOf(id, url) {
+    if (animCache[id]) return Promise.resolve(animCache[id].k);
+    if (kindAsked[id]) return kindAsked[id];
+    const p = new Promise((go) => { if (kindSlots > 0) { kindSlots--; go(); } else kindWaiting.push(go); })
+      .then(() => fetch(url, { method: 'HEAD', credentials: 'same-origin' })
         .then((r) => { const ct = (r.headers.get('content-type') || '').toLowerCase(); return r.ok ? (/^video\//.test(ct) ? 'v' : /gif/.test(ct) ? 'g' : 's') : null; })
-        .catch(() => probeVideo(url)) // some images are sent on to another server, which the check can't follow; a video player can
-        .then((k) => {
-          animRunning--;
-          if (k) {
-            animCache[id] = { k: k, t: Date.now() };
-            saveAnimCache();
-            if (k !== 's' && animOn && c.isConnected) addAnim(c, thumbOf(c) || im, id, k);
-          }
-          pumpAnim();
-        });
-    }
+        .catch(() => probeVideo(url))) // some images are sent on to another server, which the check can't follow; a video player can
+      .catch(() => null)
+      .then((k) => {
+        const next = kindWaiting.shift();
+        if (next) next(); else kindSlots++;
+        delete kindAsked[id];
+        if (k) { animCache[id] = { k: k, t: Date.now() }; saveAnimCache(); }
+        return k;
+      });
+    kindAsked[id] = p;
+    return p;
   }
   // Plays the address in a hidden, muted video player: 'v' if it's a clip, 's' if the player can't (a picture), null if unsure
   function probeVideo(url) {
@@ -1618,23 +1615,61 @@
       v.src = url;
     });
   }
+
+  const animIO = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
+    entries.forEach((en) => { if (en.isIntersecting) { animIO.unobserve(en.target); lookAtCard(en.target); } });
+  }, { rootMargin: '600px 0px' }) : null;
+  const playIO = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
+    entries.forEach((en) => { const v = en.target; if (en.isIntersecting && animOn) { const p = v.play(); if (p && p.catch) p.catch(() => {}); } else v.pause(); });
+  }, { rootMargin: '100px 0px' }) : null;
+  const animRO = 'ResizeObserver' in window ? new ResizeObserver((entries) => entries.forEach((en) => placeAnim(en.target))) : null;
+  function scanAnim() {
+    if ((!animOn && !gifOnly) || !animIO) return;
+    getCards().forEach((c) => {
+      const im = thumbOf(c), id = thumbId(im);
+      if (!id) { markGif(c); return; }
+      if (c.dataset.ychAnim === id) { if (gifOnly && !gifRunning) gifPursue(c); return; }
+      c.dataset.ychAnim = id;                                // looked at (a card re-used for another listing gets a new id)
+      markGif(c);
+      if (gifOnly && !gifRunning) gifPursue(c);
+      if (animCache[id] && animCache[id].k === 's') return;  // known still picture
+      animIO.observe(c);                                     // clips are only added once they're near the screen
+    });
+  }
+  function lookAtCard(c) {
+    const im = thumbOf(c), id = thumbId(im);
+    if (!id || !c.isConnected) return;
+    kindOf(id, resizeUrl(im, id)).then((k) => {
+      if (!k) c._ychKindTried = true;
+      markGif(c);
+      if ((k === 'v' || k === 'g') && animOn && c.isConnected) addAnim(c, thumbOf(c) || im, id, k);
+    });
+  }
   // the clip sits exactly over the still (same box and rounded corners), so the card's layout doesn't change
+  function placeTag(im, tag) {
+    if (!tag || !im.offsetWidth) return;
+    const sale = im.parentElement && im.parentElement.querySelector('.sale');
+    tag.style.left = (im.offsetLeft + 6) + 'px';
+    tag.style.top = (im.offsetTop + (sale ? 24 : 6)) + 'px';
+  }
   function placeAnim(im) {
     const el = im._ychAnim;
-    if (!el || !el.isConnected) return;
-    el.style.left = im.offsetLeft + 'px';
-    el.style.top = im.offsetTop + 'px';
-    el.style.width = im.offsetWidth + 'px';
-    el.style.height = im.offsetHeight + 'px';
-    el.style.borderRadius = getComputedStyle(im).borderRadius;
-    const tag = el._ychTag, sale = im.parentElement && im.parentElement.querySelector('.sale');
-    if (tag) { tag.style.left = (im.offsetLeft + 6) + 'px'; tag.style.top = (im.offsetTop + (sale ? 24 : 6)) + 'px'; }
+    if (el && el.isConnected) {
+      el.style.left = im.offsetLeft + 'px';
+      el.style.top = im.offsetTop + 'px';
+      el.style.width = im.offsetWidth + 'px';
+      el.style.height = im.offsetHeight + 'px';
+      el.style.borderRadius = getComputedStyle(im).borderRadius;
+      placeTag(im, el._ychTag);
+    }
+    if (im._ychSaid && im._ychSaid.isConnected) placeTag(im, im._ychSaid);
   }
   function addAnim(c, im, id, k) {
     if (!im || (im._ychAnim && im._ychAnim.isConnected)) return;
     const a = im.parentElement;
     if (!a) return;
     if (getComputedStyle(a).position === 'static') a.style.position = 'relative';
+    if (im._ychSaid) { im._ychSaid.remove(); im._ychSaid = null; } // the GIF tag takes its place
     let el;
     if (k === 'g') { el = document.createElement('img'); el.alt = ''; }
     else {
@@ -1657,6 +1692,125 @@
     placeAnim(im);
     if (animRO) animRO.observe(im);
     if (k !== 'g' && playIO) playIO.observe(el);
+  }
+
+  // ----- Says it's animated: the title or description mentions animation, even when the picture is a still -----
+  const ANIM_WORDS = /\b(?:anima(?:ted|tion|tions|te|ting|do|da|dos|das|ción|cion|ção|cao|zione|tie)|gifs?|apng|live ?2d)\b|анимац|анимир|гифк/gi;
+  const ANIM_NOT = /(?:\b(?:not?|non|without|sin)|n't|(?:^|[\s(])(?:без|не))[\s-]*$/i;
+  function saysAnimated(text) {
+    if (!text) return false;
+    ANIM_WORDS.lastIndex = 0;
+    let m;
+    while ((m = ANIM_WORDS.exec(text))) {
+      if (ANIM_NOT.test(text.slice(Math.max(0, m.index - 14), m.index))) continue; // "not animated", "non-animated", "no GIF"
+      return true;
+    }
+    return false;
+  }
+  function cardTitle(c) {
+    const t = c.querySelector('.title') || [...c.querySelectorAll('[title]')].find((e) => !e.closest('.ych-tiers') && !e.classList.contains('cr') && !/\bych-/.test(e.className));
+    return t ? (t.getAttribute('title') || t.textContent || '') : '';
+  }
+  // 'img' / 'title' / 'desc' (why it counts as animated), 'no', or null while something is still unknown
+  function gifWhy(c) {
+    const im = thumbOf(c), id = thumbId(im);
+    const k = id && animCache[id] ? animCache[id].k : null;
+    if (k === 'v' || k === 'g') return 'img';
+    if (saysAnimated(cardTitle(c))) return 'title';
+    const aid = auctionId(cardHref(c));
+    const e = aid ? tierCache[aid] : null;
+    if (e && saysAnimated(e.d || '')) return 'desc';
+    const imgKnown = !id || !!k || !!c._ychKindTried;
+    const descKnown = !aid || !!e || !!c.dataset.ychTierDone; // read, or reading it failed
+    return imgKnown && descKnown ? 'no' : null;
+  }
+  function markGif(c) {
+    const why = gifWhy(c);
+    const v = why === 'no' ? 'n' : why ? 'y' : '?';
+    if (c.dataset.ychGif !== v) {
+      c.dataset.ychGif = v;
+      if (v === 'y' && gifOnly) requestAnimationFrame(() => refitCard(c)); // was hidden: lay its chips out again
+    }
+    if (why === 'title' || why === 'desc') saidTag(c, why);
+    return v;
+  }
+  function saidTag(c, why) {
+    const im = thumbOf(c);
+    if (!im || (im._ychAnim && im._ychAnim.isConnected) || (im._ychSaid && im._ychSaid.isConnected)) return;
+    const a = im.parentElement;
+    if (!a) return;
+    if (getComputedStyle(a).position === 'static') a.style.position = 'relative';
+    const tag = document.createElement('span');
+    tag.className = 'ych-gif-tag ych-said';
+    tag.title = 'The ' + (why === 'title' ? 'title' : 'description') + ' says it\'s animated';
+    if (a.querySelector('.sale')) tag.style.top = '24px';
+    a.prepend(tag);
+    im._ychSaid = tag;
+    placeTag(im, tag);
+  }
+  function refitCard(c) {
+    const box = c.querySelector('.ych-tiers');
+    if (box) fitChips(box);
+    const im = thumbOf(c);
+    if (im) placeAnim(im);
+  }
+
+  // ----- "Only GIFs": load every listing, check each one, show only the animated ones -----
+  let gifRunning = false;
+  // In "Only GIFs" mode: go and find out whatever is still unknown about a card (its picture first, then its description)
+  function gifPursue(c) {
+    if (markGif(c) !== '?') return;
+    const im = thumbOf(c), id = thumbId(im);
+    if (id && !animCache[id] && !c._ychKindTried) {
+      if (!c._ychKindAsked) {
+        c._ychKindAsked = true;
+        kindOf(id, resizeUrl(im, id)).then((k) => { if (!k) c._ychKindTried = true; if (gifOnly) gifPursue(c); });
+      }
+      return;
+    }
+    enqueueTiers(c); // the description comes with the price tiers (and is saved with them)
+  }
+  async function gifOnlyRun() {
+    if (!gifOnly || gifRunning || !isListingUrl()) return;
+    gifRunning = true;
+    try {
+      if (!animOn) gifBtn.click();
+      if (!tiersOn) tierBtn.click(); // descriptions are read with the price tiers
+      if (!allLoaded) await loadAll();
+      if (!gifOnly) return;
+      cancelled = false;
+      let lastOpen = -1, still = 0;
+      while (gifOnly && !cancelled) {
+        const cards = getCards();
+        let found = 0, open = 0;
+        cards.forEach((c) => {
+          if (c.dataset.ychGif !== 'y' && c.dataset.ychGif !== 'n') gifPursue(c); // decided cards stay decided
+          const v = c.dataset.ychGif;
+          if (v === 'y') found++; else if (v !== 'n') open++;
+        });
+        if (!open) {
+          showToast(found ? 'Only GIFs: ' + found + ' animated listing' + (found === 1 ? '' : 's') : 'Only GIFs: no animated listings here', false);
+          hideToast(3500);
+          break;
+        }
+        showToast('Only GIFs: ' + found + ' found · ' + (cards.length - open) + ' of ' + cards.length + ' checked', true);
+        // nothing moving for a minute with nothing left to do: count the rest as not animated
+        still = open === lastOpen && !tierQueue.length && !tierActive ? still + 1 : 0;
+        lastOpen = open;
+        if (still > 120) { cards.forEach((c) => { if (c.dataset.ychGif === '?') c.dataset.ychGif = 'n'; }); continue; }
+        await sleep(500);
+      }
+      if (cancelled) {
+        if (gifOnly) {
+          const n = getCards().filter((c) => c.dataset.ychGif === 'y').length;
+          showToast('Only GIFs stopped: ' + n + ' found so far', false);
+          hideToast(3500);
+        }
+        refreshTierObservers(); // drop the queued description reads
+      }
+    } finally {
+      gifRunning = false;
+    }
   }
 
   // ================= Buttons + dropdown =================
@@ -1738,7 +1892,26 @@
     if (animOn) scanAnim();
   });
 
-  const ALL_BTNS = [loadBtn, tierBtn, sortBtn, gifBtn, clearBtn];
+  const gifOnlyBtn = document.createElement('button');
+  gifOnlyBtn.style.cssText = BTN_CSS;
+  gifOnlyBtn.title = 'Show only animated listings: an animated picture, or a title or description that says it\'s animated. Loads all listings and checks each one (saved, so it\'s quick the next time).';
+  const updateGifOnlyBtn = () => { gifOnlyBtn.textContent = 'Only GIFs: ' + (gifOnly ? 'On' : 'Off'); };
+  updateGifOnlyBtn();
+  gifOnlyBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    gifOnly = !gifOnly;
+    try { localStorage.setItem(GIF_ONLY_KEY, gifOnly ? '1' : '0'); } catch (err) {}
+    document.documentElement.classList.toggle('ych-gifonly', gifOnly && isListingUrl());
+    updateGifOnlyBtn();
+    if (gifOnly) { statsCount('gif_only'); gifOnlyRun(); }
+    else {
+      if (gifRunning) cancelled = true;
+      hideToast(0);
+      requestAnimationFrame(() => getCards().forEach(refitCard)); // cards that were hidden: lay their chips out again
+    }
+  });
+
+  const ALL_BTNS = [loadBtn, tierBtn, sortBtn, gifBtn, gifOnlyBtn, clearBtn];
   let fallbackBar = null;
 
   function ensureOptions() {
@@ -1809,12 +1982,13 @@
   scanAnim();
 
   async function autoRestore() {
-    if (mode === 'default' && !sortOn) return;
+    if (mode === 'default' && !sortOn) { if (gifOnly) gifOnlyRun(); return; }
     for (let i = 0; i < 10 && !findSortSelect(); i++) await sleep(300);
-    if (!findSortSelect()) return;
+    if (!findSortSelect()) { if (gifOnly) gifOnlyRun(); return; }
     await loadAll();
     applySort();
     window.scrollTo(0, 0);
+    if (gifOnly) gifOnlyRun();
   }
   autoRestore();
 
