@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YCH.art Price Tiers
 // @namespace    https://ych.art/
-// @version      1.35
+// @version      1.36
 // @description  Price tiers under each YCH.art card, equal row heights, optional "Load all" button, optional slow background prefetch, price sort + true-cost sort in the sort dropdown (sorts what is loaded, remembers your choice); works on phones
 // @match        https://ych.art/*
 // @grant        GM_getValue
@@ -35,6 +35,8 @@
   const GM_ASYNC = !GM_SYNC && typeof GM !== 'undefined' && !!GM && typeof GM.getValue === 'function' && typeof GM.setValue === 'function';
   const GM_KEYS = ['stats_bids', 'stats_bidsync', 'stats_counts', 'stats_creators', 'stats_days', 'stats_hours', 'stats_id', 'stats_last', 'stats_name', 'stats_recent', 'stats_refresh_checked', 'stats_seen', 'stats_ver']; // what this script saves (used when the app can't list its saved values)
   const LS_PREFIX = 'ych_gm_';
+  // Requests always use the full address: Tampermonkey on Edge for Android doesn't read "/path" as this site's address
+  const absUrl = (u) => new URL(u, location.href).href;
   const gmStore = {};
   const gmCopy = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
   function gmGet(k, d) {
@@ -361,7 +363,7 @@
     for (const url of ['/bids', '/bids?sort=1']) {
       let doc;
       try {
-        const r = await fetch(url, { credentials: 'same-origin' });
+        const r = await fetch(absUrl(url), { credentials: 'same-origin' });
         if (!r.ok || /\/login/.test(r.url)) return; // not logged in
         doc = new DOMParser().parseFromString(await r.text(), 'text/html');
       } catch (e) { return; }
