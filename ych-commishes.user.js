@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YCH.Commishes Price Sorter + Tier Chips
 // @namespace    https://ych.commishes.com/
-// @version      5.32
+// @version      5.33
 // @description  Price sort (loads ALL listings first), a "Sort by true cost" toggle, price-tier chips (grouped by section, with a true-cost chip) inside each card, animated GIF previews on the cards, an "Only GIFs" filter and a bigger hover; works on phones
 // @match        https://ych.commishes.com/*
 // @grant        GM_getValue
@@ -35,6 +35,8 @@
   const GM_ASYNC = !GM_SYNC && typeof GM !== 'undefined' && !!GM && typeof GM.getValue === 'function' && typeof GM.setValue === 'function';
   const GM_KEYS = ['stats_bids', 'stats_bidsync', 'stats_bidsync_full', 'stats_counts', 'stats_creators', 'stats_days', 'stats_hours', 'stats_id', 'stats_last', 'stats_name', 'stats_recent', 'stats_refresh_checked', 'stats_seen', 'stats_ver']; // what this script saves (used when the app can't list its saved values)
   const LS_PREFIX = 'ych_gm_';
+  // Requests always use the full address: Tampermonkey on Edge for Android doesn't read "/path" as this site's address
+  const absUrl = (u) => new URL(u, location.href).href;
   const gmStore = {};
   const gmCopy = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
   function gmGet(k, d) {
@@ -365,7 +367,7 @@
     for (let page = 1; page <= Math.min(pages, first ? 15 : 2); page++) {
       let j;
       try {
-        const r = await fetch('/bids/history.json?page=' + page, { credentials: 'same-origin' });
+        const r = await fetch(absUrl('/bids/history.json?page=' + page), { credentials: 'same-origin' });
         if (!r.ok) return; // not logged in
         j = await r.json();
       } catch (e) { return; }
@@ -726,22 +728,24 @@
     return card;
   }
   // Returns true when the feed worked (even if nothing was missing), false to fall back to scrolling
+  let feedProblem = '';
   async function feedLoad() {
     const tpl = pickTemplate();
     if (!tpl || !feedUrl()) return false;
     const grid = tpl.parentElement;
     const have = new Set(getCards().map((c) => pathOf(cardHref(c))));
     let lastId = null, calls = 0, added = 0;
+    feedProblem = '';
     while (calls < FEED_MAX_CALLS && !cancelled) {
       let j;
       try {
-        const r = await fetch(feedUrl(lastId), { credentials: 'same-origin' });
-        if (!r.ok) return calls > 0;
+        const r = await fetch(absUrl(feedUrl(lastId)), { credentials: 'same-origin' });
+        if (!r.ok) { feedProblem = 'the site answered ' + r.status; return calls > 0; }
         j = await r.json();
-      } catch (e) { return calls > 0; }
+      } catch (e) { feedProblem = String((e && e.message) || e).slice(0, 80); return calls > 0; }
       calls++;
       const items = (j && Array.isArray(j.payload)) ? j.payload : null;
-      if (!items) return calls > 1;
+      if (!items) { feedProblem = 'unexpected reply'; return calls > 1; }
       if (!items.length) break;
       let fresh = 0;
       const frag = document.createDocumentFragment();
@@ -780,7 +784,13 @@
     try {
       showToast('Loading all listings…', true);
       const viaFeed = await feedLoad();
-      if (!viaFeed && !cancelled) { await scrollLoad(); if (!cancelled) await pageLoad(); }
+      if (!viaFeed && !cancelled) {
+        // say why, so a problem on some browser can be reported
+        showToast('Couldn\'t read the listing feed' + (feedProblem ? ' (' + feedProblem + ')' : '') + '. Scrolling instead…', true);
+        await sleep(2500);
+        await scrollLoad();
+        if (!cancelled) await pageLoad();
+      }
     } finally {
       loading = false;
       const n = getCards().length;
@@ -1669,7 +1679,7 @@
     if (animCache[id]) return Promise.resolve(animCache[id].k);
     if (kindAsked[id]) return kindAsked[id];
     const p = new Promise((go) => { if (kindSlots > 0) { kindSlots--; go(); } else kindWaiting.push(go); })
-      .then(() => fetch(url, { method: 'HEAD', credentials: 'same-origin' })
+      .then(() => fetch(absUrl(url), { method: 'HEAD', credentials: 'same-origin' })
         .then((r) => { const ct = (r.headers.get('content-type') || '').toLowerCase(); return r.ok ? (/^video\//.test(ct) ? 'v' : /gif/.test(ct) ? 'g' : 's') : null; })
         .catch(() => probeVideo(url))) // some images are sent on to another server, which the check can't follow; a video player can
       .catch(() => null)
