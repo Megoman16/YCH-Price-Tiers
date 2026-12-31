@@ -1,12 +1,17 @@
 // ==UserScript==
 // @name         YCH.art Price Tiers
 // @namespace    https://ych.art/
-// @version      1.34
-// @description  Price tiers under each YCH.art card, equal row heights, optional "Load all" button, optional slow background prefetch, price sort + true-cost sort in the sort dropdown (sorts what is loaded, remembers your choice)
+// @version      1.35
+// @description  Price tiers under each YCH.art card, equal row heights, optional "Load all" button, optional slow background prefetch, price sort + true-cost sort in the sort dropdown (sorts what is loaded, remembers your choice); works on phones
 // @match        https://ych.art/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_xmlhttpRequest
+// @grant        GM.getValue
+// @grant        GM.setValue
+// @grant        GM.listValues
+// @grant        GM.xmlHttpRequest
+// @grant        GM.info
 // @connect      ych-stats.realmegoman16.workers.dev
 // @run-at       document-idle
 // @author       Megoman16
@@ -21,11 +26,84 @@
   if (window.__ychartTiersLoaded) return; // never run twice on the same page
   window.__ychartTiersLoaded = true;
 
+  // ================= Phones and other userscript apps =================
+  // Tampermonkey (computer; Edge or Firefox on Android; Safari on iPhone) has GM_getValue and GM_setValue. The free
+  // Userscripts app for Safari on iPhone and iPad only has the newer GM.getValue / GM.setValue, which answer later: for it,
+  // everything saved is read once at the start, kept here, and changes are saved in the background. With neither, the
+  // site's own storage is used.
+  const GM_SYNC = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
+  const GM_ASYNC = !GM_SYNC && typeof GM !== 'undefined' && !!GM && typeof GM.getValue === 'function' && typeof GM.setValue === 'function';
+  const GM_KEYS = ['stats_bids', 'stats_bidsync', 'stats_counts', 'stats_creators', 'stats_days', 'stats_hours', 'stats_id', 'stats_last', 'stats_name', 'stats_recent', 'stats_refresh_checked', 'stats_seen', 'stats_ver']; // what this script saves (used when the app can't list its saved values)
+  const LS_PREFIX = 'ych_gm_';
+  const gmStore = {};
+  const gmCopy = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
+  function gmGet(k, d) {
+    if (GM_SYNC) return GM_getValue(k, d);
+    if (GM_ASYNC) return k in gmStore && gmStore[k] !== undefined ? gmCopy(gmStore[k]) : d;
+    try { const s = localStorage.getItem(LS_PREFIX + k); return s === null ? d : JSON.parse(s); } catch (e) { return d; }
+  }
+  function gmSet(k, v) {
+    if (GM_SYNC) { GM_setValue(k, v); return; }
+    if (GM_ASYNC) {
+      gmStore[k] = gmCopy(v);
+      try { const p = GM.setValue(k, JSON.stringify(v)); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+      return;
+    }
+    try { localStorage.setItem(LS_PREFIX + k, JSON.stringify(v)); } catch (e) {}
+  }
+  function gmLoad() {
+    if (!GM_ASYNC) return Promise.resolve();
+    const list = typeof GM.listValues === 'function' ? Promise.resolve(GM.listValues()).catch(() => GM_KEYS) : Promise.resolve(GM_KEYS);
+    return list.then((keys) => Promise.all(Array.from(new Set((keys || []).concat(GM_KEYS))).map((k) =>
+      Promise.resolve(GM.getValue(k)).then((v) => {
+        if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) {} }
+        if (v !== undefined && v !== null) gmStore[k] = v;
+      }).catch(() => {})))).catch(() => {});
+  }
+  // Touch screens: a tap on the price chips opens the full list (instead of opening the listing), another tap or a tap
+  // anywhere else closes it. A mouse still shows it while hovering, and a click still opens the listing.
+  function wirePop(box, show, hide, isOpenFor) {
+    if (!window.PointerEvent) { box.addEventListener('mouseenter', () => show(box)); box.addEventListener('mouseleave', hide); return; }
+    box.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') show(box); });
+    box.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') hide(); });
+    box.addEventListener('pointerdown', (e) => { box._ptr = e.pointerType; });
+    box.addEventListener('click', (e) => {
+      if (!box._ptr || box._ptr === 'mouse') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (isOpenFor(box)) hide(); else show(box);
+    }, true);
+  }
+  function wirePopClose(selector, hide, isOpen) {
+    document.addEventListener('pointerdown', (e) => {
+      if (isOpen() && !(e.target && e.target.closest && e.target.closest(selector))) hide();
+    }, true);
+  }
+  // Phones: the dropdown's box is too narrow for the buttons, so they get a row of their own, full width
+  const NARROW = window.matchMedia ? window.matchMedia('(max-width: 767px)') : { matches: false };
+  function styleBtnsFor(btns, narrow) {
+    btns.forEach((b) => {
+      b.style.marginLeft = narrow ? '0' : '8px';
+      b.style.padding = narrow ? '6px 10px' : '4px 8px';
+      b.style.minHeight = narrow ? '32px' : '';
+    });
+  }
+  function makeBtnRow() {
+    const row = document.createElement('div');
+    row.className = 'ych-btnrow';
+    row.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;justify-content:center;align-items:center;width:100%;box-sizing:border-box;padding:6px 8px 10px';
+    return row;
+  }
+
+  gmLoad().then(main);
+  function main() {
+
   // ================= Usage stats (friends only) =================
   // Every 2 hours at most: sends a random ID, your username, the script version and feature counts to the author's stats page.
   const STATS_URL = 'https://ych-stats.realmegoman16.workers.dev/ping';
   const STATS_SCRIPT = 'ych-art';
-  const STATS_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '?';
+  const STATS_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version)
+    || (typeof GM !== 'undefined' && GM && GM.info && GM.info.script && GM.info.script.version) || '?';
   const STATS_NAME_GUESS = [];
 
   const STATS_PING_EVERY = 2 * 36e5; // report every 2 hours at most
@@ -44,23 +122,23 @@
   function statsFlush() {
     try {
       if (Object.keys(statsBuf).length) {
-        const days = GM_getValue('stats_days', {}) || {};
+        const days = gmGet('stats_days', {}) || {};
         const day = days[statsBufDay] || (days[statsBufDay] = {});
         for (const k in statsBuf) { day[k] = (day[k] || 0) + statsBuf[k]; delete statsBuf[k]; }
-        GM_setValue('stats_days', days);
+        gmSet('stats_days', days);
       }
       if (Object.keys(statsHourBuf).length) {
-        const hrs = GM_getValue('stats_hours', {}) || {};
+        const hrs = gmGet('stats_hours', {}) || {};
         for (const k in statsHourBuf) { hrs[k] = (hrs[k] || 0) + statsHourBuf[k]; delete statsHourBuf[k]; }
-        GM_setValue('stats_hours', hrs);
+        gmSet('stats_hours', hrs);
       }
     } catch (e) {}
   }
   // Counts saved by the previous version (one lump, no dates): file them under today
   try {
-    const old = GM_getValue('stats_counts', null);
+    const old = gmGet('stats_counts', null);
     if (old && Object.keys(old).length) { for (const k in old) statsCount(k, old[k]); statsFlush(); }
-    if (old) GM_setValue('stats_counts', {});
+    if (old) gmSet('stats_counts', {});
   } catch (e) {}
   window.addEventListener('pagehide', statsFlush);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') statsFlush(); });
@@ -108,26 +186,26 @@
     try {
       // Recently viewed posts (title + link) for the stats page's hover list: newest 40 kept
       if (postId && info && /^https:[/][/]/.test(info.url || '')) {
-        const rec = (GM_getValue('stats_recent', []) || []).filter((v) => !(v.site === site && v.id === String(postId)));
+        const rec = (gmGet('stats_recent', []) || []).filter((v) => !(v.site === site && v.id === String(postId)));
         rec.unshift({ site: site, creator: name, id: String(postId), title: (info.title || '').trim().slice(0, 100), url: info.url.slice(0, 200), thumb: statsPreviewImage(), t: Date.now() });
-        GM_setValue('stats_recent', rec.slice(0, 40));
+        gmSet('stats_recent', rec.slice(0, 40));
       }
       const today = statsDay();
       if (postId) {
-        const seen = GM_getValue('stats_seen', {}) || {};
+        const seen = gmGet('stats_seen', {}) || {};
         const k = site + ':' + postId;
         if (seen[k] === today) return;
         seen[k] = today;
         const keys = Object.keys(seen);
         if (keys.length > 600) keys.slice(0, keys.length - 500).forEach((x) => delete seen[x]);
-        GM_setValue('stats_seen', seen);
+        gmSet('stats_seen', seen);
       }
-      const all = GM_getValue('stats_creators', {}) || {};
+      const all = gmGet('stats_creators', {}) || {};
       const key = site + ':' + name.toLowerCase();
       const c = all[key] || (all[key] = { name: name, site: site, views: 0 });
       c.views++;
       c.name = name;
-      GM_setValue('stats_creators', all);
+      gmSet('stats_creators', all);
       statsCount('posts_viewed');
     } catch (e) {}
   }
@@ -135,7 +213,7 @@
     if (!id || !(amt > 0)) return;
     extra = extra || {};
     try {
-      const all = GM_getValue('stats_bids', {}) || {};
+      const all = gmGet('stats_bids', {}) || {};
       const key = site + ':' + id;
       const cur = all[key];
       if (cur && amt < cur.amt && !(extra.won && !cur.won)) return; // an older, lower bid on the same auction
@@ -148,7 +226,7 @@
         status: status.slice(0, 12), won: won, t: extra.t || Date.now(), sent: false };
       const keys = Object.keys(all);
       if (keys.length > 800) keys.sort((a, b) => all[a].t - all[b].t).slice(0, keys.length - 800).forEach((x) => delete all[x]);
-      GM_setValue('stats_bids', all);
+      gmSet('stats_bids', all);
     } catch (e) {}
   }
   const statsHandle = (a) => decodeURIComponent((a.getAttribute('href') || '').replace(/[?#].*$/, '').replace(/\/+$/, '').split('/').pop() || '').toLowerCase();
@@ -182,8 +260,8 @@
   }
   function statsName() {
     const found = statsFindName();
-    if (found) { GM_setValue('stats_name', found); return found; }
-    return GM_getValue('stats_name', '') || ''; // empty: the stats page keeps the last known name
+    if (found) { gmSet('stats_name', found); return found; }
+    return gmGet('stats_name', '') || ''; // empty: the stats page keeps the last known name
   }
 
   function statsBrowser() {
@@ -201,54 +279,54 @@
     try {
       // A new script version reports right away (so the stats page shows the update); otherwise every 2 hours
       // force: new bids were just found, so send them now (at most once a minute)
-      const since = Date.now() - GM_getValue('stats_last', 0);
-      if (statsSending || (GM_getValue('stats_ver') === STATS_VERSION && since < (force ? 6e4 : STATS_PING_EVERY))) return;
+      const since = Date.now() - gmGet('stats_last', 0);
+      if (statsSending || (gmGet('stats_ver') === STATS_VERSION && since < (force ? 6e4 : STATS_PING_EVERY))) return;
       statsFlush();
-      let id = GM_getValue('stats_id');
-      if (!id) { id = (crypto.randomUUID ? crypto.randomUUID() : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, (c) => (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16))); GM_setValue('stats_id', id); }
+      let id = gmGet('stats_id');
+      if (!id) { id = (crypto.randomUUID ? crypto.randomUUID() : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, (c) => (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16))); gmSet('stats_id', id); }
       const gm = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest
         : (typeof GM !== 'undefined' && GM && GM.xmlHttpRequest) ? GM.xmlHttpRequest : null;
       if (!gm) return;
-      const days = GM_getValue('stats_days', {}) || {};
-      const hours = GM_getValue('stats_hours', {}) || {};
-      const creators = GM_getValue('stats_creators', {}) || {};
-      const allBids = GM_getValue('stats_bids', {}) || {};
+      const days = gmGet('stats_days', {}) || {};
+      const hours = gmGet('stats_hours', {}) || {};
+      const creators = gmGet('stats_creators', {}) || {};
+      const allBids = gmGet('stats_bids', {}) || {};
       const bidsToSend = {};
       for (const k in allBids) if (!allBids[k].sent) bidsToSend[k] = allBids[k];
-      const info = typeof GM_info !== 'undefined' ? GM_info : null;
+      const info = typeof GM_info !== 'undefined' ? GM_info : (typeof GM !== 'undefined' && GM && GM.info) || null;
       statsSending = true;
       gm({
         method: 'POST', url: STATS_URL, timeout: 15000,
         headers: { 'Content-Type': 'application/json' },
-        data: JSON.stringify({ id: id, name: statsName(), script: STATS_SCRIPT, version: STATS_VERSION, today: statsDay(), days: days, hours: hours, creators: creators, bids: bidsToSend, recent: GM_getValue('stats_recent', []) || [],
+        data: JSON.stringify({ id: id, name: statsName(), script: STATS_SCRIPT, version: STATS_VERSION, today: statsDay(), days: days, hours: hours, creators: creators, bids: bidsToSend, recent: gmGet('stats_recent', []) || [],
           tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''), browser: statsBrowser(),
           manager: info && info.scriptHandler ? info.scriptHandler + ' ' + (info.version || '') : '' }),
         onload: (r) => {
           statsSending = false;
           if (r.status !== 200) return;
-          GM_setValue('stats_last', Date.now()); GM_setValue('stats_ver', STATS_VERSION);
+          gmSet('stats_last', Date.now()); gmSet('stats_ver', STATS_VERSION);
           // Take away only what was sent (more may have been counted while it was on its way)
           statsFlush();
-          const nowDays = GM_getValue('stats_days', {}) || {};
+          const nowDays = gmGet('stats_days', {}) || {};
           for (const d in days) {
             if (!nowDays[d]) continue;
             for (const k in days[d]) { nowDays[d][k] = (nowDays[d][k] || 0) - days[d][k]; if (nowDays[d][k] <= 0) delete nowDays[d][k]; }
             if (!Object.keys(nowDays[d]).length) delete nowDays[d];
           }
-          GM_setValue('stats_days', nowDays);
-          const nowHours = GM_getValue('stats_hours', {}) || {};
+          gmSet('stats_days', nowDays);
+          const nowHours = gmGet('stats_hours', {}) || {};
           for (const h in hours) { nowHours[h] = (nowHours[h] || 0) - hours[h]; if (nowHours[h] <= 0) delete nowHours[h]; }
-          GM_setValue('stats_hours', nowHours);
-          const nowCreators = GM_getValue('stats_creators', {}) || {};
+          gmSet('stats_hours', nowHours);
+          const nowCreators = gmGet('stats_creators', {}) || {};
           for (const k in creators) {
             if (!nowCreators[k]) continue;
             nowCreators[k].views -= creators[k].views;
             if (nowCreators[k].views <= 0) delete nowCreators[k];
           }
-          GM_setValue('stats_creators', nowCreators);
-          const nowBids = GM_getValue('stats_bids', {}) || {};
+          gmSet('stats_creators', nowCreators);
+          const nowBids = gmGet('stats_bids', {}) || {};
           for (const k in bidsToSend) if (nowBids[k] && nowBids[k].amt === bidsToSend[k].amt) nowBids[k].sent = true;
-          GM_setValue('stats_bids', nowBids);
+          gmSet('stats_bids', nowBids);
         },
         onerror: () => { statsSending = false; },
         ontimeout: () => { statsSending = false; },
@@ -276,10 +354,10 @@
   // Your bids: read from your own bids pages (ych.art/bids for current, ?sort=1 for past), which show your bid on
   // each auction and whether you're winning / outbid / won / lost. Only your highest bid per auction is kept.
   async function statsBidSync() {
-    const last = GM_getValue('stats_bidsync', 0);
+    const last = gmGet('stats_bidsync', 0);
     const onAuction = /^\/(auction|bids)\b/.test(location.pathname);
     if (Date.now() - last < (onAuction ? 2 * 6e4 : 30 * 6e4)) return;
-    GM_setValue('stats_bidsync', Date.now());
+    gmSet('stats_bidsync', Date.now());
     for (const url of ['/bids', '/bids?sort=1']) {
       let doc;
       try {
@@ -303,27 +381,27 @@
     }
   }
   // Read your bid history, then report. Bids not sent yet are sent without waiting the usual 2 hours.
-  const statsHasUnsentBids = () => Object.values(GM_getValue('stats_bids', {}) || {}).some((b) => !b.sent);
+  const statsHasUnsentBids = () => Object.values(gmGet('stats_bids', {}) || {}).some((b) => !b.sent);
   // The stats page has a "Request fresh data" button: if it was pressed after our last report, report now
   // (skipping the 2-hour wait). Checked at most every 5 minutes, only while a page of this site is open.
   function statsCheckRefresh(then) {
     const done = (v) => { try { then(!!v); } catch (e) {} };
     try {
-      if (Date.now() - GM_getValue('stats_refresh_checked', 0) < 5 * 6e4) return done(false);
-      GM_setValue('stats_refresh_checked', Date.now());
+      if (Date.now() - gmGet('stats_refresh_checked', 0) < 5 * 6e4) return done(false);
+      gmSet('stats_refresh_checked', Date.now());
       const gm = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest
         : (typeof GM !== 'undefined' && GM && GM.xmlHttpRequest) ? GM.xmlHttpRequest : null;
       if (!gm) return done(false);
       gm({
         method: 'GET', url: STATS_URL.replace(/\/ping$/, '/refresh'), timeout: 10000,
-        onload: (r) => { let t = 0; try { t = JSON.parse(r.responseText).t || 0; } catch (e) {} done(t > GM_getValue('stats_last', 0)); },
+        onload: (r) => { let t = 0; try { t = JSON.parse(r.responseText).t || 0; } catch (e) {} done(t > gmGet('stats_last', 0)); },
         onerror: () => done(false), ontimeout: () => done(false),
       });
     } catch (e) { done(false); }
   }
   async function statsSyncThenPing() {
     const asked = await new Promise((res) => statsCheckRefresh(res));
-    if (asked) GM_setValue('stats_bidsync', 0); // re-read bid history now too
+    if (asked) gmSet('stats_bidsync', 0); // re-read bid history now too
     try { await statsBidSync(); } catch (e) {}
     statsPing(asked || statsHasUnsentBids());
   }
@@ -464,7 +542,7 @@
   function showToast(text, withStop) {
     if (!toast) {
       toast = document.createElement('div');
-      toast.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:999999;display:flex;gap:10px;align-items:center;padding:10px 14px;border-radius:10px;background:rgba(30,30,30,.94);color:#fff;font:13px system-ui,sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.4)';
+      toast.style.cssText = 'position:fixed;right:16px;bottom:16px;max-width:calc(100vw - 32px);box-sizing:border-box;z-index:999999;display:flex;gap:10px;align-items:center;padding:10px 14px;border-radius:10px;background:rgba(30,30,30,.94);color:#fff;font:13px system-ui,sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.4)';
       toast.innerHTML = '<span class="m"></span><button style="cursor:pointer;border:0;border-radius:6px;padding:5px 9px;background:#c0392b;color:#fff;font:inherit">Stop</button>';
       toast.querySelector('button').onclick = () => { cancelled = true; };
       document.body.appendChild(toast);
@@ -521,6 +599,49 @@
     }
   }
 
+  // ych.art can show a whole range of pages at once ("?page=1-50", with the same sort and category as now), so one
+  // request brings in every listing. Ranges of 50 pages until one adds nothing. false: that didn't work here.
+  async function rangeLoad() {
+    invalidateCards();
+    const existing = new Set(getCards().map(cardHref));
+    let worked = false;
+    for (let from = 1; from <= 451 && !cancelled; from += 50) {
+      const u = new URL(location.href);
+      u.searchParams.set('page', from + '-' + (from + 49));
+      showToast('Loading all listings… ' + existing.size + ' found', true);
+      let doc;
+      try {
+        const res = await fetch(u.href, { credentials: 'same-origin' });
+        if (!res.ok) break;
+        doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+      } catch (e) { break; }
+      const all = getCards(doc);
+      if (from === 1 && !all.length) break; // this page doesn't take ranges
+      worked = true;
+      const fresh = all.filter((c) => {
+        const h = cardHref(c);
+        if (!h || existing.has(h)) return false;
+        existing.add(h);
+        return true;
+      });
+      if (!fresh.length) break;
+      invalidateCards();
+      const live = getCards();
+      const last = live[live.length - 1];
+      if (!last) return false;
+      let ref = last;
+      fresh.forEach((c) => {
+        const node = document.importNode(c, true);
+        // hundreds of pictures: only fetch them as they come near the screen (saves data on phones)
+        node.querySelectorAll('img').forEach((im) => { im.loading = 'lazy'; im.decoding = 'async'; });
+        ref.parentElement.insertBefore(node, ref.nextSibling);
+        ref = node;
+      });
+      invalidateCards();
+      await sleep(300);
+    }
+    return worked;
+  }
   async function pageLoad() {
     invalidateCards();
     const existing = new Set(getCards().map(cardHref));
@@ -564,8 +685,10 @@
     statsCount('load_all');
     try {
       showToast('Loading all listings…', true);
-      await scrollLoad();
-      if (!cancelled) await pageLoad();
+      if (!(await rangeLoad()) && !cancelled) {
+        await scrollLoad();
+        if (!cancelled) await pageLoad();
+      }
     } finally {
       loading = false;
       invalidateCards();
@@ -1040,8 +1163,12 @@
     if (top + h > window.innerHeight - 8) top = r.top - h - 4;
     pop.style.left = left + 'px';
     pop.style.top = Math.max(8, top) + 'px';
+    popFor = box;
   }
-  function hidePop() { if (pop) pop.style.display = 'none'; }
+  function hidePop() { if (pop) pop.style.display = 'none'; popFor = null; }
+  let popFor = null;
+  const popOpenFor = (box) => popFor === box && !!pop && pop.style.display !== 'none';
+  wirePopClose('.ychart-tiers', hidePop, () => !!popFor);
 
   function countPrices(list) {
     const m = new Map();
@@ -1107,8 +1234,7 @@
     });
 
     box._lines = Array.from(new Set(tiers.map((t) => t.line.replace(/\s+/g, ' ').trim())));
-    box.addEventListener('mouseenter', () => showPop(box));
-    box.addEventListener('mouseleave', hidePop);
+    wirePop(box, showPop, hidePop, popOpenFor);
 
     // Let the card grow so the block shows in full
     card.style.setProperty('height', 'auto', 'important');
@@ -1169,7 +1295,7 @@
     cards.forEach(restoreStyles);
     restoreStyles(parent);
     cards.forEach((c) => saveStyles(c, LAYOUT_PROPS));
-    saveStyles(parent, ['position', 'height', 'min-height']);
+    saveStyles(parent, ['position', 'height', 'min-height', 'width']);
 
     // 2) natural size of each card (content height), plus the site's columns and widths
     cards.forEach((c) => { imp(c, 'height', 'auto'); imp(c, 'min-height', '0'); imp(c, 'max-height', 'none'); imp(c, 'align-self', 'start'); });
@@ -1187,6 +1313,8 @@
     xs.forEach((x) => { if (!lefts.length || x - lefts[lefts.length - 1] > 8) lefts.push(x); });
     const n = lefts.length;
     if (!n) return;
+    // One card per row (ych.art on a phone): no rows to even out, so keep the site's own layout, unless a sort needs the new order
+    if (n === 1 && mode === 'default') { cards.forEach(restoreStyles); return; }
     const startY = Math.max(0, Math.min.apply(null, info.map((i) => i.y)));
 
     // Optional ordering. Array.sort is stable, so ties keep the site's order.
@@ -1223,6 +1351,7 @@
       y += rowH + ROW_GAP;
     }
     if (getComputedStyle(parent).position === 'static') imp(parent, 'position', 'relative');
+    imp(parent, 'width', pr.width + 'px'); // with every card lifted out, a centred container would shrink to nothing
     imp(parent, 'height', Math.ceil(y + 8) + 'px');
     imp(parent, 'min-height', '0');
     const dt = performance.now() - t0;
@@ -1487,6 +1616,8 @@
   document.addEventListener('input', onSelectEvent, true);
 
   let fallbackBar = null;
+  let btnRow = null;
+  if (NARROW.addEventListener) NARROW.addEventListener('change', () => ensureButtons());
   function ensureButtons() {
     const sel = findSortSelect();
     if (sel) {
@@ -1494,12 +1625,23 @@
       if (fallbackBar) { fallbackBar.remove(); fallbackBar = null; }
       // Only (re)insert when our buttons aren't next to the dropdown's container yet;
       // never fight other scripts over exact ordering.
-      if ([loadBtn, tierBtn, clearBtn, sortBtn, prefetchBtn].some((b) => b.parentElement !== sel.parentElement)) {
+      const btns = [loadBtn, tierBtn, clearBtn, sortBtn, prefetchBtn];
+      if (NARROW.matches) {
+        // Phones: a full-width row right under the "Sort:" box
+        const form = sel.closest('form') || sel.parentElement;
+        if (!btnRow) btnRow = makeBtnRow();
+        if (btnRow.previousElementSibling !== form) form.insertAdjacentElement('afterend', btnRow);
+        if (btns.some((b) => b.parentElement !== btnRow)) { btns.forEach((b) => btnRow.appendChild(b)); styleBtnsFor(btns, true); }
+        return;
+      }
+      if (btnRow) { btnRow.remove(); btnRow = null; }
+      if (btns.some((b) => b.parentElement !== sel.parentElement)) {
         sel.insertAdjacentElement('afterend', loadBtn);
         loadBtn.insertAdjacentElement('afterend', tierBtn);
         tierBtn.insertAdjacentElement('afterend', clearBtn);
         clearBtn.insertAdjacentElement('afterend', sortBtn);
         sortBtn.insertAdjacentElement('afterend', prefetchBtn);
+        styleBtnsFor(btns, false);
       }
       return;
     }
@@ -1552,4 +1694,5 @@
   }
   autoRestore();
   if (prefetchOn) setTimeout(prefetchTick, 4000);
+  } // main
 })();
