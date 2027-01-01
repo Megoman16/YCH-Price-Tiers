@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FB Marketplace Price Helper
 // @namespace    https://github.com/Megoman16/YCH-Price-Tiers
-// @version      4.9
+// @version      5.0
 // @description  Shows what a Facebook Marketplace item sells for new and used. Reads the listing you open (or press Check on a card), finds its retail price at Google Shopping, Best Buy, Walmart and Amazon plus used prices on eBay, and remembers them for revisits, search results and other listings of the same item.
 // @author       Megoman16
 // @match        https://www.facebook.com/*
@@ -1347,12 +1347,23 @@
   let books = ROLE === 'facebook' ? get(K.books, {}) : {};    // series key -> {series, vol, ca, us, srcCa, srcUs, text, t, v, none}
   const BOOK_VER = 1;
   const seriesKey = x => normQ(x).replace(/\b(?:the|a|an)\b/g, ' ').replace(/\s+/g, ' ').trim();
-  const bookPriceOf = series => { const b = books[seriesKey(series)]; return b && b.v === BOOK_VER && Date.now() - b.t < LIMIT.bookMs ? b : null; };
+  // Canadian ÷ US cover price of English manga and novels (VIZ US$9.99 = C$12.99, US$14.99 = C$19.99, Kodansha US$10.99 = C$14.99)
+  const CA_PER_US = 1.32;
+  // Two prices that can't both be one book's cover price (C$7.99 vs US$10.95, C$31.95 vs US$9.99): keep the one more results agreed
+  // on (US$ on a tie: English manga is priced in US$ first). A missing or dropped C$ is worked out from the US$ (marked ≈).
+  function bookPriceFix(b) {
+    if (!b || b.none) return b;
+    let ca = b.ca, us = b.us, caEst = false, odd = false;
+    if (ca && us && (ca / us < 1.05 || ca / us > 1.75)) { odd = true; if ((b.nCa || 0) > (b.nUs || 0)) us = null; else ca = null; }
+    if (!ca && us) { ca = Math.round(us * CA_PER_US * 100) / 100; caEst = true; }
+    return Object.assign({}, b, { ca, us, caEst, odd });
+  }
+  const bookPriceOf = series => { const b = books[seriesKey(series)]; return b && b.v === BOOK_VER && Date.now() - b.t < LIMIT.bookMs ? bookPriceFix(b) : null; };
   const twoDp = n => (Math.round(n * 100) / 100).toFixed(2);
   // "C$19.99 (US$14.99)": your region's price first
   function bookMoney(pr, region) {
     if (!pr) return '';
-    const ca = pr.ca ? 'C$' + twoDp(pr.ca) : '', us = pr.us ? 'US$' + twoDp(pr.us) : '';
+    const ca = pr.ca ? (pr.caEst ? '≈C$' : 'C$') + twoDp(pr.ca) : '', us = pr.us ? 'US$' + twoDp(pr.us) : '';
     const [a, b] = region === 'us' ? [us, ca] : [ca, us];
     return a ? a + (b ? ` <span class="muted">(${b})</span>` : '') : b;
   }
@@ -1461,7 +1472,9 @@
       if (ask != null) { sumAsk += ask * c; nAsk += c; }
     }
     const askTone = (ask, lp) => `<b class="${ask / lp <= 0.5 ? 'good' : ask / lp >= 0.9 ? 'bad' : ''}">${pct(ask, lp)}%</b>`;
-    const tipOf = pr => pr && pr.text ? `List price from ${[pr.srcCa, pr.srcUs].filter(Boolean).join(' / ')}: “${pr.text}”` : '';
+    const tipOf = pr => pr && pr.text ? `List price from ${[pr.srcCa, pr.srcUs].filter(Boolean).join(' / ')}: “${pr.text}”` +
+      (pr.odd ? ' (the C$ and US$ prices found didn’t match each other, so the better-supported one is used)' : '') +
+      (pr.caEst ? ` (C$ worked out from the US$ × ${CA_PER_US})` : '') : '';
     // a series with several volumes on one line ("Vol. 0–8, 10–15, 17–23, 25–29"); single books one per line
     const groups = new Map();
     for (const b of bf.list) {
@@ -1506,6 +1519,7 @@
       }
       const other = bf.list.filter(b => !b.sold && !localBookPrice(bookPriceOf(b.series), region) && bookPriceOf(b.series) && !bookPriceOf(b.series).none);
       if (other.length) tot += `<div class="muted">${other.length} only had a ${region === 'us' ? 'Canadian' : 'US'} price, so ${other.length === 1 ? 'it isn’t' : 'they aren’t'} in the total.</div>`;
+      if (region !== 'us' && avail.some(b => (bookPriceOf(b.series) || {}).caEst)) tot += `<div class="muted">≈ = worked out from the US price (about ×${CA_PER_US}), when no Canadian one was found or the two didn’t match.</div>`;
     }
     // the seller's own count ("31 book manga lot") vs what was found: the rest may be in the other photos
     const said = (`${info.title}\n${info.desc}`.match(/\b(\d{1,3})\s*(?:[- ]?(?:books?|manga|mangas|volumes?|vols?)\b)/i) || [])[1];
