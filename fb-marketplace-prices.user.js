@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FB Marketplace Price Helper
 // @namespace    https://github.com/Megoman16/YCH-Price-Tiers
-// @version      4.8
+// @version      4.9
 // @description  Shows what a Facebook Marketplace item sells for new and used. Reads the listing you open (or press Check on a card), finds its retail price at Google Shopping, Best Buy, Walmart and Amazon plus used prices on eBay, and remembers them for revisits, search results and other listings of the same item.
 // @author       Megoman16
 // @match        https://www.facebook.com/*
@@ -824,8 +824,27 @@
     if (w.some(x => isModelWord(x) || /^\d+(?:-\d+)?mm$/i.test(x))) return false;   // has a model / focal length
     return /^\d+\s+[a-z]/.test(n) || w.length === 1;                                // "3 camera cases", "Tripod"
   };
+  // A heading over a list of selling points, not of things in the sale: "✨ Features:", "Specs:", "Highlights:"
+  const FEATURE_HEAD = /\b(?:(?:key\s+)?features?|specs?|specifications?|tech(?:nical)? details|highlights?|benefits?|pros|cons|perks|details|description|overview|about(?: (?:this|the) \w+)?|why (?:buy|you'll love it|choose)|notes?|condition|info(?:rmation)?|perfect for|great for|ideal for|good for|reasons? to buy)\s*$/i;
+  // A bullet that is a selling point: no model number, no product word, and two or more feature words
+  // ("Premium Sennheiser sound quality", "Active Noise Cancellation (ANC)", "Wireless Bluetooth connectivity")
+  const FEATURE_WORD = /\b(?:sound|audio|bass|treble|vocals?|quality|noise|cancell?(?:ation|ing)|anc|connectivity|bluetooth|wi-?fi|wireless|battery|life|long[- ]lasting|hours?|comfort(?:able)?|design|lightweight|portable|durable|waterproof|water[- ]resistant|performance|technology|compatible|compatibility|support(?:s|ed)?|resolution|charging|built[- ]in|hands[- ]free|crystal|clear|immersive|premium|detail(?:ed)?|travel|commut\w*|everyday|ergonomic|adjustable|foldable|touch|controls?|voice|assistant|app|multipoint|stereo|hi-?fi|ultra|smooth|powerful|stylish|sleek|responsive|fast|high|excellent|deep|rich|active|passive|transparency|mode|pairing|range|seamless|intuitive)\b/gi;
+  const PRODUCT_WORD = /\b(?:case|cover|charger|cable|cord|adapter|dongle|receiver|stand|mount|bag|pouch|strap|pads?|tips?|remote|manual|box|lens|camera|body|battery pack|speaker|headphones?|earbuds?|headset|mic|microphone|controller|console|keyboard|mouse|monitor|tablet|laptop|phone|watch|dock|hub|drive|card|kit)\b/i;
+  const FEATURE_ONE = new RegExp(FEATURE_WORD.source, 'i');
+  function featureLine(l) {
+    const t = String(l).replace(/\([^)]*\)/g, ' ').replace(/[\p{Extended_Pictographic}\ufe0f]/gu, ' ');
+    const ws = t.split(/[\s,/]+/).filter(Boolean);
+    // a model has letters and digits ("WH-1000XM5", "T7"); "30 hours" or "Bluetooth 5.1" is a spec, not a model
+    if (ws.some(w => (isModelWord(w) && /[a-z]/i.test(w)) || /^\d+(?:-\d+)?mm$/i.test(w))) return false;
+    if (PRODUCT_WORD.test(t) || PIECE_NOUN.test(t)) return false;
+    const nf = (t.match(FEATURE_WORD) || []).length;
+    if (nf >= 2) return true;
+    const rest = ws.filter(w => !FEATURE_ONE.test(w) && !/^[\d.,+%×x]+[a-z]{0,3}$/i.test(w) && !/^(?:up|to|with|for|and|of|the|a|an|in|on|all|day|over|plus|&|-|–)$/i.test(w));
+    return nf >= 1 && !rest.length;                 // "Bluetooth 5.1", "Up to 24h battery"
+  }
   function readItems(text) {
     const items = [];
+    let featureList = false;                          // under "Features:": the lines are selling points, not items
     let noun = '';                                    // "Lenses are:" -> the bullets below are lenses
     let run = [];                                     // short plain lines in a row: "Nikon D70" / "Pentax ME Super" / "Tamron 28-300"
     const endRun = () => { if (run.length >= 3) items.push(...run); run = []; };
@@ -837,18 +856,22 @@
       if (!line) continue;                           // "Nikon D50 body" / (blank) / "Nikon 18-55mm lens": still one list
       if (!BULLET.test(line) && plainPiece(line)) {
         const nm = line.replace(/[.;,]+$/, '').replace(/[\p{Extended_Pictographic}\ufe0f]/gu, ' ').trim();
+        if (featureList || featureLine(nm)) continue;
         run.push({ name: nm, price: null, sold: SOLD_ANY.test(nm), noun: '', part: true, misc: genericPiece(nm) });
         continue;
       }
       endRun();
       if (/:\s*$/.test(line) && line.length < 60 && !BULLET.test(line)) {
+        featureList = FEATURE_HEAD.test(line.replace(/:\s*$/, '').replace(/[\p{Extended_Pictographic}\ufe0f*_#]/gu, ' ').trim());
+        if (featureList) { noun = ''; continue; }
         const w = line.replace(/:\s*$/, '').replace(/\b(?:are|is|include[sd]?|the|my|this|set|of|following|listed|here)\b/gi, ' ').trim().split(/\s+/).pop() || '';
         noun = /^[a-z]{3,}$/i.test(w) ? singular(w.toLowerCase()) : '';
         continue;
       }
       if (line.length > 180) { noun = ''; continue; }
       const bullet = BULLET.test(line);
-      if (!bullet) noun = '';
+      if (!bullet) { noun = ''; featureList = false; }
+      else if (featureList) continue;
       const sold = SOLD_LEAD.test(line) || SOLD_ANY.test(line);
       const pending = PENDING_ANY.test(line);
       line = line.replace(/̶/g, '').replace(SOLD_LEAD, '').replace(/\(\s*sold\s*\)|\[\s*sold\s*\]|[-–—]\s*sold\s*$/ig, '')
@@ -864,6 +887,7 @@
         continue;
       }
       if (colon && colon[2].length >= 15 && !NOT_A_PART.test(colon[1])) line = colon[1].trim();
+      if (!new RegExp(MONEY).test(line) && featureLine(line)) continue;   // a selling point, not a piece
       const m = line.match(ITEM_LINE);
       if (m) {                                         // priced line
         const nm = m[1].replace(/\s+(?:is|are|for|at|only)\s*$/i, '').replace(/\s{2,}/g, ' ').trim();
@@ -1213,6 +1237,12 @@
   const VOLS_LINE = new RegExp(String.raw`^\s*(?:vol(?:ume)?s?\.?|books?|#)\s*:?\s*(${VOL_LIST})\s*\.?\s*$`, 'i');
   const MISS_RE = new RegExp(String.raw`\b(?:missing|except|excluding|without|not included|minus|lacking)\b\s*:?\s*(?:vol(?:ume)?s?\.?\s*|books?\s*|#)?(${VOL_LIST})`, 'i');
   const DUP_RE = /\b(?:(?:a\s+)?(?:second|2nd|extra|duplicate|spare|another)|two|2)\s+cop(?:y|ies)\s+of\s+(?:vol(?:ume)?\.?\s*|#)?(\d{1,3})|\b(?:vol(?:ume)?\.?\s*|#)(\d{1,3})\s*(?:x\s?2|×\s?2|\(x2\)|twice)/gi;
+  // "20th Century Boys (12–16) — $100", "Mob Psycho 100 (1–10 + Reigen) — $100": the volumes in brackets, one price for them
+  const GROUP_LINE = /^(.{2,90}?)\s*\(([^()]{1,60})\)\s*(?:[-–—:=|]+\s*)?(?:CA?\$|\$)\s?(\d{1,5}(?:\.\d{1,2})?)\b(.*)$/i;
+  const VOL_GROUP = new RegExp(String.raw`^\s*(?:vol(?:ume)?s?\.?\s*)?(${VOL_LIST})\s*(?:(?:\+|&|,|and|plus)\s*([A-Za-z][\w'’ .:-]{1,40}?))?\s*$`, 'i');
+  // "Giganto Maxia — $18": a one-book title (no volume number) with its own price
+  const SINGLE_LINE = /^(.{3,90}?)\s+[-–—:=|]+\s*(?:CA?\$|\$)\s?(\d{1,5}(?:\.\d{1,2})?)\s*(?:CAD|cad)?\s*[.!]?\s*$/;
+  const NOT_A_BOOK_LINE = /\b(?:shipping|delivery|deposit|each|all|everything|bundle|lot|total|obo|firm|price|asking|paid|retail|cash|e-?transfer|pick ?up)\b/i;
   // the listing's one series when it doesn't say "Vol." next to it: "Jujutsu Kaisen manga, 28 books (English, VIZ)"
   const seriesFromText = x => tidySeries(String(x || '').split(/\s[-–—|]\s|,|\bmanga\b|\bbooks?\b|\blot\b|\bset\b|\bvol(?:ume)?s?\b|\bcomplete\b|\bcollection\b|\bseries\b/i)[0]);
   // books named in the description or title: [{series, vol, copies, ask, sold, pending}]
@@ -1228,7 +1258,7 @@
       seen.set(k, b);
       out.push(b);
     };
-    let inc = null, miss = [], dups = [];
+    let inc = null, miss = [], dups = [], grp = 0;
     for (const line of lines.concat([title || ''])) {
       const isTitle = line === title;
       // what's in a lot ("Included: 0–8, 10–15…", "Volumes: 1-5, 7"), what's missing ("Missing: 9, 16"), extra copies
@@ -1239,7 +1269,31 @@
       if (im) { inc = (inc || []).concat(volList(im[1])); continue; }
       if (mm && !VOL_RE.test(line.slice(0, mm.index))) continue;
       const m = line.match(VOL_RE);
-      if (!m) continue;
+      if (!m) {
+        if (isTitle) continue;
+        const clean = line.replace(/[\p{Extended_Pictographic}\ufe0f]/gu, ' ').replace(/^[\s\-–—*•·>]+/, '').replace(/\s{2,}/g, ' ').trim();
+        const sold = /\bsold\b/i.test(clean), pending = /\bpending\b/i.test(clean);
+        const g = clean.match(GROUP_LINE), gv = g && g[2].match(VOL_GROUP);
+        if (g && gv) {
+          const series = tidySeries(g[1]);
+          const vols = volList(gv[1]);
+          if (series.length < 2 || !/[a-z]{2}/i.test(series) || !vols.length || vols.length > 200) continue;
+          const extra = gv[2] ? gv[2].trim() : '';
+          const price = +g[3], n = vols.length + (extra ? 1 : 0);
+          const each = /^\s*(?:each|ea\.?|apiece|per (?:book|volume|vol))\b/i.test(g[4] || '');
+          const id = ++grp;
+          for (const v of vols) add(series, v, { ask: each ? price : price / n, grp: each ? 0 : id, grpAsk: each ? null : price, grpN: n, sold, pending });
+          if (extra) add(series, 1000 + id, { ask: each ? price : price / n, grp: each ? 0 : id, grpAsk: each ? null : price, grpN: n, extra, note: '+ ' + extra, sold, pending });
+          continue;
+        }
+        const s1 = clean.match(SINGLE_LINE);
+        if (s1 && !/\(|\d{1,3}\s*$/.test(s1[1]) && !NOT_A_BOOK_LINE.test(s1[1]) && !NOT_AN_ITEM.test(s1[1])) {
+          // a one-book title keeps its words ("… Story Collection" is the book's name); only bullets, "SOLD" and trailing marks go
+          const series = s1[1].replace(/^(?:sold|pending|available)\b[\s:\-–]*/i, '').replace(/[\s,:;\-–—]+$/, '').trim();
+          if (series.length >= 2 && /[a-z]{2}/i.test(series) && series.split(/\s+/).length <= 12) add(series, 1, { ask: +s1[2], standalone: true, sold, pending });
+        }
+        continue;
+      }
       const series = tidySeries(line.slice(0, m.index));
       if (series.length < 2 || !/[a-z]{2}/i.test(series) || series.split(/\s+/).length > 10) continue;
       const vols = volList(m[1]);
@@ -1333,7 +1387,7 @@
   }
 
   // one web search per series ("Hell's Paradise: Jigokuraku Vol. 1 paperback list price"), 3 tabs at a time
-  const bookQuery = (series, vol) => `${series} Vol. ${vol} paperback list price`;
+  const bookQuery = (series, vol) => vol == null ? `${series} paperback list price` : `${series} Vol. ${vol} paperback list price`;
   const bookQueue = [];
   const bookBusy = series => !!jobs['book|' + seriesKey(series)] || bookQueue.some(q => q.key === 'book|' + seriesKey(series));
   function bookPrice(series, vol, region, force) {
@@ -1380,7 +1434,7 @@
   function findBooks(info, force) {
     const bf = booksFor(info);
     if (info.img && (force ? bf.src !== 'description' : !bf.list.length && !bf.tried)) { bookLens(info); return; }   // prices follow Lens's answer
-    for (const b of seriesOf(bf.list)) bookPrice(b.series, b.vol, info.region, force);
+    for (const b of seriesOf(bf.list)) bookPrice(b.series, b.standalone ? null : b.vol, info.region, force);
   }
   const booksAutoDone = {};
   function autoBooks(info) {
@@ -1411,7 +1465,7 @@
     // a series with several volumes on one line ("Vol. 0–8, 10–15, 17–23, 25–29"); single books one per line
     const groups = new Map();
     for (const b of bf.list) {
-      const k = (b.sold ? 'sold|' : '') + seriesKey(b.series) + (b.ask != null ? '|' + b.vol : '');
+      const k = (b.sold ? 'sold|' : '') + seriesKey(b.series) + (b.grp ? '|g' + b.grp : b.ask != null ? '|' + b.vol : '');
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(b);
     }
@@ -1421,15 +1475,17 @@
       const n = g.reduce((a, x) => a + (x.copies || 1), 0);
       const ask = b.ask != null ? b.ask : !b.sold && asks.each != null ? asks.each : null;
       const dup = g.filter(x => (x.copies || 1) > 1);
-      const vols = g.length > 1 ? `Vol. ${volRanges(g.map(x => x.vol))}` : `Vol. ${b.vol}`;
+      const main = g.filter(x => !x.extra);
+      const vols = b.standalone ? '' : (main.length > 1 ? `Vol. ${volRanges(main.map(x => x.vol))}` : main.length ? `Vol. ${main[0].vol}` : '') +
+        g.filter(x => x.extra).map(x => ` + ${x.extra}`).join('');
       const missing = g.length > 1 && bf.missing && bf.missing.length ? ` · missing ${bf.missing.join(', ')}` : '';
       const what = pr && !pr.none
         ? `new ${bookMoney(pr, region)}${n > 1 ? ' each' : ''}${n > 1 && lp ? ` = <b>${region === 'us' ? 'US$' : 'C$'}${twoDp(lp * n)}</b>` : ''}${ask != null && lp ? ` · asking ${askTone(ask, lp)}` : ''}`
         : pr && pr.none ? 'no list price found' : working ? 'finding the list price…' : b.sold ? '' : 'list price not looked up yet';
-      return `<li class="${b.sold ? 'sold' : ''}"><span class="nm" title="${esc(tipOf(pr))}">${esc(b.series)} <b>${vols}</b>` +
-        (n > 1 || dup.length || b.note ? `<br><span class="muted">${n} book${n === 1 ? '' : 's'}${g.some(x => x.note) ? ` (${g.map(x => x.note).filter(Boolean).join(', ')})` : ''}${dup.length ? ` (2 copies of Vol. ${dup.map(x => x.vol).join(', ')})` : ''}${missing}</span>` : '') +
+      return `<li class="${b.sold ? 'sold' : ''}"><span class="nm" title="${esc(tipOf(pr))}">${esc(b.series)}${vols ? ` <b>${esc(vols)}</b>` : ''}` +
+        (n > 1 || dup.length || (b.note && !b.extra) ? `<br><span class="muted">${n} book${n === 1 ? '' : 's'}${g.some(x => x.note && !x.extra) ? ` (${g.filter(x => !x.extra).map(x => x.note).filter(Boolean).join(', ')})` : ''}${dup.length ? ` (2 copies of Vol. ${dup.map(x => x.vol).join(', ')})` : ''}${missing}</span>` : '') +
         (what ? `<br><span class="muted">${what}</span>` : '') + '</span>' +
-        (ask != null && !b.sold ? `<b class="pr">${money(ask)}${b.ask == null || n > 1 ? '<small> ea</small>' : ''}</b>` : '') +
+        (ask != null && !b.sold ? (b.grpAsk != null ? `<b class="pr">${money(b.grpAsk)}${n > 1 ? `<small> for ${n}</small>` : ''}</b>` : `<b class="pr">${money(ask)}${b.ask == null || n > 1 ? '<small> ea</small>' : ''}</b>`) : '') +
         (b.sold ? `<span class="muted sd">${b.pending ? 'pending' : 'sold'}</span>` : working ? '<span class="sd"><span class="spin"></span></span>' : '') + '</li>';
     }).join('');
     const from = bf.src === 'description' ? 'named in the description' : bf.src === 'photo' ? 'read from the photo by Google Lens' : bf.src === 'photo matches' ? 'Google Lens matches for the photo (check them)' : '';
@@ -1456,7 +1512,8 @@
     if (said && bf.list.length && +said !== nBooks && +said > 1)
       tot += `<div class="muted">The listing says ${said} books; ${nBooks} ${bf.src === 'description' ? 'are named in the description' : 'were found in the main photo'}${+said > nBooks && bf.src !== 'description' ? ' (the rest may only be in the other photos)' : ''}.</div>`;
     // "31 book manga lot + funkos": the price covers more than the books
-    const extras = [...new Set((`${info.title} ${info.desc}`.match(/\b(?:funko(?: pops?)?s?|figures?|figurines?|statues?|plush(?:ies)?|posters?|dvds?|blu-?rays?|video games?|trading cards?|keychains?|shirts?)\b/gi) || []).map(x => x.toLowerCase()))];
+    const ownText = `${info.title} ${String(info.desc || '').split(/(?<=[.!?\n])\s*/).filter(x => !/\b(?:other|more) (?:listings?|items?|posts?|ads?)\b|\bmy (?:profile|page|shop|store)\b|\bcheck out my\b/i.test(x)).join(' ')}`;
+    const extras = [...new Set((ownText.match(/\b(?:funko(?: pops?)?s?|figures?|figurines?|statues?|plush(?:ies)?|posters?|dvds?|blu-?rays?|video games?|trading cards?|keychains?|shirts?)\b/gi) || []).map(x => x.toLowerCase()))];
     if (extras.length && bf.list.length) tot += `<div class="muted">The price also covers ${esc(extras.slice(0, 4).join(', '))}: not in the list or the total, so the book deal is better than this.</div>`;
     const autoOn = get(K.autoBooks, true);
     return `<div><label>Books in this listing</label>
@@ -2550,14 +2607,16 @@
   const USED_HOSTS = /(?:^|\.)(?:ebay|thriftbooks|abebooks|betterworldbooks|worldofbooks|wob|etsy|facebook|kijiji|mercari|poshmark|depop|craigslist|reddit|goodreads|instagram|youtube|pinterest|wikipedia|fandom|alibris|biblio|bookoutlet|camelcamelcamel|amazon\.[a-z.]+\/gp\/offer)\./i;
   function readBookPrices(series, vol, region) {
     const sTok = tokens(series).filter(w => w.length > 2 && !/^(the|and|vol)$/.test(w));
-    const volRe = new RegExp(String.raw`\b(?:vol(?:ume)?\.?|#|book)\s*0*${vol}\b|\(\s*0*${vol}\s*\)`, 'i');
+    const volRe = vol == null ? /./ : new RegExp(String.raw`\b(?:vol(?:ume)?\.?|#|book)\s*0*${vol}\b|\(\s*0*${vol}\s*\)`, 'i');
+    const SET_WORDS = /box ?set|collection|complete (?:set|series)|\d+\s*books? set|bundle/i;
+    const setOk = SET_WORDS.test(series);      // "Sneeze: Naoki Urasawa Story Collection" is one book
     const cands = [];
     for (const b of readWebResults()) {
       const tks = new Set(tokens(b.text));
       if (sTok.length && sTok.filter(w => tks.has(w)).length < Math.ceil(sTok.length * 0.6)) continue;
       if (!volRe.test(b.text)) continue;
       const omni = /\d-in-1|omnibus/i.test(series);
-      if (/box ?set|collection|complete (?:set|series)|\d+\s*books? set|bundle/i.test(b.title) || (!omni && /\bvol(?:ume)?s?\.?\s*\d+\s*[-–]\s*\d+|omnibus|\d-in-1/i.test(b.title))) continue;
+      if ((!setOk && SET_WORDS.test(b.title)) || (!omni && /\bvol(?:ume)?s?\.?\s*\d+\s*[-–]\s*\d+|omnibus|\d-in-1/i.test(b.title))) continue;
       const usedHost = USED_HOSTS.test(b.host + '.');
       const caHost = /\.ca$/i.test(b.host) || /\/en[-_]ca\b|\/fr[-_]ca\b/i.test(b.url);
       for (const m of b.text.matchAll(/(US\s?\$|C\s?\$|CA\s?\$|CAD\s?\$?|USD\s?\$?|CDN\s?\$?|£|€|\$)\s?(\d{1,3}\.\d{2})(\s*(?:USD|CAD|CDN|US\b))?/g)) {
@@ -2598,7 +2657,7 @@
       const r = readBookPrices(lk.name, lk.vol, lk.region);
       set(K.bookResult, Object.assign({ series: lk.name, vol: lk.vol, t: Date.now() }, r));
       const shown = [r.ca ? 'C$' + twoDp(r.ca) : '', r.us ? 'US$' + twoDp(r.us) : ''].filter(Boolean).join(' / ');
-      toast(shown ? `<b>Price helper:</b> list price of <b>${esc(lk.name)} Vol. ${lk.vol}</b>: ${shown}. Sent to the Marketplace panel.<br><span style="color:#b0b3b8">You can close this tab.</span>`
+      toast(shown ? `<b>Price helper:</b> list price of <b>${esc(lk.name)}${lk.vol != null ? ' Vol. ' + lk.vol : ''}</b>: ${shown}. Sent to the Marketplace panel.<br><span style="color:#b0b3b8">You can close this tab.</span>`
         : `<b>Price helper:</b> no list price for <b>${esc(lk.name)}</b> in these results.`);
     };
     setTimeout(attempt, 1200);
